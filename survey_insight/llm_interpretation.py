@@ -3,17 +3,18 @@ from __future__ import annotations
 import json
 import os
 import re
-import urllib.error
 import urllib.request
 from typing import Any
 
 from .explanations import apply_topic_explanation
 from .models import AnalysisPackage, Topic
+from .preprocessing import mask_pii
 from .provider_config import (
     ANTHROPIC_MESSAGES_URL,
     DEFAULT_AZURE_API_VERSION,
     GEMINI_API_BASE_URL,
     OPENAI_RESPONSES_URL,
+    explain_failure,
     provider_config,
 )
 VALID_SENTIMENT_LABELS = {"positive", "neutral", "negative", "mixed"}
@@ -34,9 +35,9 @@ def enhance_with_user_llm(
     if not provider_name:
         return []
     if not api_key:
-        return ["Provider가 선택되었지만 API Key가 없어 로컬 해석만 사용했습니다."]
+        return ["외부 AI를 골랐지만 API 키가 없어 로컬 해석만 사용했습니다."]
     if _looks_like_placeholder_key(api_key):
-        return ["테스트 또는 예시 API Key로 보여 외부 호출을 생략하고 로컬 해석만 사용했습니다."]
+        return ["테스트 또는 예시 API 키로 보여 외부 호출을 생략하고 로컬 해석만 사용했습니다."]
     try:
         request = _chat_request(provider_name, base_url, model, azure_api_version)
         payload = _build_provider_payload(package, request)
@@ -46,7 +47,7 @@ def enhance_with_user_llm(
         _apply_llm_interpretation(package, interpretation, str(request["source"]))
         return []
     except Exception as exc:
-        return [f"LLM 해석 보강에 실패해 로컬 해석만 사용했습니다: {_safe_error(exc)}"]
+        return [f"외부 AI로 해석을 보강하지 못해 로컬 해석만 사용했습니다. {explain_failure(exc)}."]
 
 
 def _chat_request(
@@ -416,7 +417,8 @@ def _optional_signed_score(value: Any) -> float | None:
 
 
 def _clean_text(value: Any, fallback: str, max_length: int = 500) -> str:
-    text = re.sub(r"\s+", " ", str(value or "")).strip()
+    # 외부 AI에는 가린 글만 보내지만, 돌아온 이름과 요약도 보고서에 그대로 실리므로 같은 규칙으로 가린다.
+    text = mask_pii(re.sub(r"\s+", " ", str(value or "")).strip())[0]
     if not text:
         return fallback
     if len(text) <= max_length:
@@ -444,14 +446,6 @@ def _require_text(value: str | None, label: str) -> str:
     if not text:
         raise ValueError(f"{label} is required.")
     return text
-
-
-def _safe_error(exc: Exception) -> str:
-    if isinstance(exc, urllib.error.HTTPError):
-        return f"HTTP {exc.code}"
-    if isinstance(exc, urllib.error.URLError):
-        return "network error"
-    return exc.__class__.__name__
 
 
 def _shorten(value: str, limit: int) -> str:

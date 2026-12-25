@@ -164,8 +164,8 @@ class KoreanSentimentContextTests(unittest.TestCase):
 
     def test_rules_have_separate_provenance_from_lexicon(self) -> None:
         result = analyze_text_sentiment("교육에 만족합니다.")
-        self.assertEqual(result.rules_version, "1.1.0")
-        self.assertEqual(result.lexicon_version, "1.0.0")
+        self.assertEqual(result.rules_version, "1.2.0")
+        self.assertEqual(result.lexicon_version, "1.1.0")
 
 
 if __name__ == "__main__":

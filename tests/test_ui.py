@@ -110,7 +110,7 @@ class UiHtmlTests(unittest.TestCase):
             "sentimentDetail(topic",
             "어휘 극성 신호",
             "처리 우선도",
-            "전체 토픽을 처리 우선도 신호순으로 정렬",
+            "응답이 많고 급하다는 표현이 많은 토픽부터",
             "쉽게 읽는 해석",
             "토픽 수를 정한 이유",
             "읽을 때 주의할 점",

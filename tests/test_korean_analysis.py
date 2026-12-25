@@ -12,9 +12,9 @@ from sklearn.feature_extraction.text import CountVectorizer, TfidfVectorizer
 from sklearn.metrics import adjusted_rand_score
 
 from survey_insight.edits import apply_edit
-from survey_insight.exports import export_excel
+from survey_insight.exports import COLUMN_LABELS, export_excel
 from survey_insight.models import TableData, TextDocument
-from survey_insight.pipeline import analyze_table, build_cross_analysis
+from survey_insight.pipeline import SMALL_GROUP_LABEL, analyze_table, build_cross_analysis, hide_derivable_cells
 from survey_insight.preprocessing import analyze_morphemes, is_no_opinion, normalize_text, tokenize_keywords
 from survey_insight.sentiment import (aggregate_document_sentiment, analyze_text_sentiment,
                                       load_sentiment_lexicon, sentiment_lexicon_info, sentiment_payload)
@@ -34,7 +34,8 @@ class KoreanSentimentTests(unittest.TestCase):
 
     def test_negation_stays_inside_clause_and_handles_double_negation(self) -> None:
         cases = [
-            ("설명은 좋지만 실습 자료가 없습니다.", "positive"),
+            # 앞 절의 '좋다'는 그대로 두고, 뒤 절의 '자료가 없다'는 따로 불만으로 센다.
+            ("설명은 좋지만 실습 자료가 없습니다.", "mixed"),
             ("좋지 않은 것은 아닙니다.", "positive"),
             ("불편함이 없어요.", "positive"),
             ("전혀 유용하지 않아요.", "negative"),
@@ -76,7 +77,7 @@ class KoreanSentimentTests(unittest.TestCase):
     def test_dictionary_is_bundled_and_versioned(self) -> None:
         info = sentiment_lexicon_info()
         self.assertGreaterEqual(len(load_sentiment_lexicon()), 150)
-        self.assertEqual(info["version"], "1.0.0")
+        self.assertEqual(info["version"], "1.1.0")
         self.assertEqual(len(info["sha256"]), 64)
 
     def test_unavailable_morphology_is_explicit_degraded_path(self) -> None:
@@ -130,7 +131,7 @@ class KoreanTopicIntegrationTests(unittest.TestCase):
         self.assertIn("감정분포", book.sheetnames)
         headers = [cell.value for cell in book["원자료_토픽배정"][1]]
         for name in ["sentiment_label", "sentiment_evidence", "score_method", "topic_tokens"]:
-            self.assertIn(name, headers)
+            self.assertIn(COLUMN_LABELS[name], headers)
         self.assertNotIn("original_text", headers)
 
     def test_repeating_three_subjects_does_not_force_more_topics(self) -> None:
@@ -179,10 +180,35 @@ class KoreanTopicIntegrationTests(unittest.TestCase):
         for index, document in enumerate(package.documents):
             document.metadata["group"] = "small" if index == 0 else "large"
         rows = build_cross_analysis(package.documents, package.assignments, package.selected_topics, ["group"])
-        small = next(row for row in rows if row["group_value"] == "small")
+        small = next(row for row in rows if row["group_value"] == SMALL_GROUP_LABEL)
         self.assertTrue(small["suppressed"])
         self.assertIsNone(small["display_count"])
         self.assertIsNone(small["sentiment_counts"])
+        self.assertIsNone(small["negative_band"])
         for row in rows:
             if not row["suppressed"]:
-                self.assertEqual(sum(row["sentiment_counts"].values()), row["count"])
+                self.assertTrue(row["negative_band"])
+                if row["sentiment_counts"]:
+                    self.assertEqual(sum(row["sentiment_counts"].values()), row["count"])
+
+    def test_sentiment_cells_under_five_leave_only_a_rough_negative_share(self) -> None:
+        def cell(**counts: int) -> dict:
+            row = {"group_column": "부서", "group_value": "총무", "topic_id": "T01", "count": sum(counts.values()), "share": 1.0,
+                   "suppressed": False, "sentiment_counts": {"positive": 0, "neutral": 0, "negative": 0, "mixed": 0, **counts}}
+            hide_derivable_cells([row], {"T01": row["count"]})
+            return row
+
+        one = cell(positive=9, negative=1)
+        self.assertEqual((one["sentiment_counts"], one["negative_band"]), (None, "4분의 1 미만"))
+        self.assertEqual(cell(neutral=8, negative=4)["negative_band"], "4분의 1 이상 절반 미만")
+        shown = cell(positive=5, negative=12)
+        self.assertEqual((shown["sentiment_counts"]["negative"], shown["negative_band"]), (12, "절반 이상"))
+        # 저장해 둔 결과에 다시 적용해도 남긴 비중이 사라지지 않는다.
+        hide_derivable_cells([one], {"T01": 10})
+        self.assertEqual(one["negative_band"], "4분의 1 미만")
+        # 어떤 건수든 비중만 보고 부정이 몇 건인지 하나로 정할 수 없어야 한다.
+        for count in range(5, 60):
+            bands: dict = {}
+            for negative in range(count + 1):
+                bands.setdefault(cell(negative=negative, neutral=count - negative)["negative_band"], set()).add(negative)
+            self.assertTrue(all(len(values) > 1 for values in bands.values()), (count, bands))

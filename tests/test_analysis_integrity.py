@@ -9,7 +9,7 @@ import zipfile
 from openpyxl import load_workbook
 
 from survey_insight.edits import apply_edit
-from survey_insight.exports import export_excel, export_powerpoint, export_word
+from survey_insight.exports import COLUMN_LABELS, export_excel, export_powerpoint, export_word
 from survey_insight.models import (
     AnalysisPackage, CandidateSolution, DatasetProfile, Recommendation,
     TextDocument, Topic, TopicAssignment, to_jsonable,
@@ -64,16 +64,16 @@ class AnalysisIntegrityTests(unittest.TestCase):
                         needs_review_count=3, review_reason_counts={"hypothetical": 3})
                 workbook = load_workbook(export_excel(package, Path(tmp) / "review.xlsx"))
                 rows = list(workbook["원자료_토픽배정"].values)
-                flag = rows[1][rows[0].index("sentiment_needs_review")]
-                reasons = rows[1][rows[0].index("review_reasons")]
-                self.assertEqual(flag, None if mode == "unknown" else True)
-                self.assertEqual(reasons, "미기록" if mode == "unknown" else '["quoted_judgment"]')
+                flag = rows[1][rows[0].index(COLUMN_LABELS["sentiment_needs_review"])]
+                reasons = rows[1][rows[0].index(COLUMN_LABELS["review_reasons"])]
+                self.assertEqual(flag, "미기록" if mode == "unknown" else "필요")
+                self.assertEqual(reasons, "미기록" if mode == "unknown" else "인용된 평가")
                 summary_rows = list(workbook["감정분포"].values)
-                count = next(row[1] for row in summary_rows if row[0] == "needs_review_count")
+                count = next(row[1] for row in summary_rows if row[0] == COLUMN_LABELS["needs_review_count"])
                 expected = "미기록" if mode == "unknown" else (3 if mode == "summary" else 2)
                 self.assertEqual(count, expected)
-                reason_counts = next(row[1] for row in summary_rows if row[0] == "review_reason_counts")
-                self.assertIn("미기록" if mode == "unknown" else ("hypothetical" if mode == "summary" else "quoted_judgment"), reason_counts)
+                reason_counts = next(row[1] for row in summary_rows if row[0] == COLUMN_LABELS["review_reason_counts"])
+                self.assertIn("미기록" if mode == "unknown" else ("가정·조건 표현 3건" if mode == "summary" else "인용된 평가 2건"), reason_counts)
                 for exporter, suffix in ((export_word, "docx"), (export_powerpoint, "pptx")):
                     with zipfile.ZipFile(exporter(package, Path(tmp) / f"review.{suffix}")) as archive:
                         xml = " ".join(archive.read(name).decode("utf-8") for name in archive.namelist() if name.endswith(".xml"))
@@ -106,11 +106,11 @@ class AnalysisIntegrityTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             workbook = load_workbook(export_excel(package, Path(tmp) / "legacy-chat.xlsx"))
             rows = list(workbook["원자료_토픽배정"].values)
-            self.assertEqual(rows[1][rows[0].index("source_row_indices")], "[]")
-            self.assertEqual(rows[1][rows[0].index("source_row_mapping_status")], "not_recorded")
+            self.assertFalse(rows[1][rows[0].index(COLUMN_LABELS["source_row_indices"])])
+            self.assertEqual(rows[1][rows[0].index(COLUMN_LABELS["source_row_mapping_status"])], "없음")
             summary = list(workbook["감정분포"].values)
             self.assertIn("대화 맥락", summary[1][0])
-            self.assertTrue(any(row[0] == "source_message_count" and row[1] == 27 for row in summary))
+            self.assertTrue(any(row[0] == COLUMN_LABELS["source_message_count"] and row[1] == 27 for row in summary))
             self.assertNotIn("LEGACY_AUTHOR_GROUP", str(list(workbook["교차분석"].values)))
             target = export_word(package, Path(tmp) / "legacy-chat.docx")
             with zipfile.ZipFile(target) as archive:
@@ -145,11 +145,11 @@ class AnalysisIntegrityTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             workbook = load_workbook(export_excel(package, Path(tmp) / "chat.xlsx"))
             rows = list(workbook["원자료_토픽배정"].values)
-            self.assertEqual(rows[1][rows[0].index("source_row_indices")], "[2, 4, 7]")
-            self.assertEqual(rows[1][rows[0].index("source_message_count")], 3)
+            self.assertEqual(rows[1][rows[0].index(COLUMN_LABELS["source_row_indices"])], "2, 4, 7")
+            self.assertEqual(rows[1][rows[0].index(COLUMN_LABELS["source_message_count"])], 3)
             summary_rows = list(workbook["감정분포"].values)
             self.assertIn("대화 맥락", summary_rows[1][0])
-            self.assertTrue(any(row[0] == "source_message_count" and row[1] == 17 for row in summary_rows))
+            self.assertTrue(any(row[0] == COLUMN_LABELS["source_message_count"] and row[1] == 17 for row in summary_rows))
             for exporter, suffix in ((export_word, "docx"), (export_powerpoint, "pptx")):
                 target = exporter(package, Path(tmp) / f"chat.{suffix}")
                 with zipfile.ZipFile(target) as archive:
@@ -321,8 +321,10 @@ class AnalysisIntegrityTests(unittest.TestCase):
             self.assertEqual(restored.assignments[0].membership_scores, {})
             target = export_excel(restored, Path(tmp) / "legacy.xlsx")
             summary = list(load_workbook(target)["감정분포"].values)
-            self.assertEqual(summary[2][6], 0)
-            self.assertEqual(summary[2][7], "not_available_in_stored_result")
+            self.assertEqual(summary[0][1:6], ("긍정", "중립", "판단 못함", "부정", "혼합"))
+            self.assertIsNone(summary[2][3])  # 옛 결과는 나눠 세지 않아 비워 둔다.
+            self.assertEqual(summary[2][7], 0)
+            self.assertEqual(summary[2][8], "저장 결과에 없음")
 
 
 if __name__ == "__main__":

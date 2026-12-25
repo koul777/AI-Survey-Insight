@@ -4,7 +4,7 @@ import unittest
 
 from survey_insight.chat_preprocessing import prepare_kakao_chat_rows
 from survey_insight.models import TableData, TextDocument, Topic, TopicAssignment
-from survey_insight.pipeline import analyze_table, build_cross_analysis
+from survey_insight.pipeline import analyze_table, build_cross_analysis, hide_derivable_cells, SMALL_GROUP_LABEL
 
 
 def chat_row(message: str, time: str = "09:00", author: str = "작성자") -> dict:
@@ -61,12 +61,34 @@ class ChatAnalysisIntegrityTests(unittest.TestCase):
         documents[0].metadata["group"] = "B"
         rows = build_cross_analysis(documents, assignments, topics, ["group"])
         self.assertEqual(len(rows), 2)
-        small = next(row for row in rows if row["group_value"] == "B")
+        small = next(row for row in rows if row["group_value"] == SMALL_GROUP_LABEL)
         for field in ("count", "display_count", "share", "sentiment_counts"):
             self.assertIsNone(small[field])
+        # 토픽 합계 6건이 보고서에 나오므로 A의 5건을 보여 주면 숨긴 집단이 1건임을 알 수 있다.
         large = next(row for row in rows if row["group_value"] == "A")
-        self.assertEqual(large["count"], 5)
-        self.assertEqual(large["share"], 1.0)
+        self.assertTrue(large["suppressed"])
+        self.assertIsNone(large["count"])
+
+    def test_cells_stay_visible_when_hidden_ones_cannot_be_worked_out(self) -> None:
+        groups = ["A"] * 8 + ["B"] * 6 + ["C"] * 6
+        documents = [TextDocument(str(i), i + 1, "response", "교육", "교육", {"group": group}) for i, group in enumerate(groups)]
+        topics = [Topic("T1", "교육", "", 9, 0.5, [], []), Topic("T2", "급여", "", 9, 0.5, [], [])]
+        # T1: A 5건, B 2건, C 2건. A의 6번째 응답은 미분류라 빠진다. T2는 나머지.
+        picked = {0, 1, 2, 3, 4, 8, 9, 14, 15}
+        assignments = [TopicAssignment(doc.id, "T1" if i in picked else "T2", 1.0, False, "test") for i, doc in enumerate(documents)]
+        assignments[5] = TopicAssignment("5", "OUTLIER", 0.0, True, "test")
+        cells = {(row["topic_id"], row["group_value"]): row for row in build_cross_analysis(documents, assignments, topics, ["group"])}
+        self.assertEqual(cells[("T1", "A")]["count"], 5)
+        self.assertEqual({key for key, row in cells.items() if row["suppressed"]},
+                         {("T1", "B"), ("T1", "C"), ("T2", "A"), ("T2", "B"), ("T2", "C")})
+        # 숨긴 두 칸의 합이 2건뿐이면 둘 다 1건이므로 보이던 칸도 숨긴다.
+        rows = [{"group_column": "g", "group_value": name, "topic_id": "T1", "count": count, "display_count": count,
+                 "share": None, "suppressed": count is None, "sentiment_counts": None} for name, count in (("A", 9), ("B", None), ("C", None))]
+        hide_derivable_cells(rows, {"T1": 11})
+        self.assertTrue(rows[0]["suppressed"])
+        rows[0].update(count=9, suppressed=False)
+        hide_derivable_cells(rows, {"T1": 12})
+        self.assertFalse(rows[0]["suppressed"])
 
     def test_group_ratios_do_not_reveal_a_suppressed_sibling_cell(self) -> None:
         documents = [TextDocument(str(i), i + 1, "response", "교육", "교육", {"group": "A"}) for i in range(6)]

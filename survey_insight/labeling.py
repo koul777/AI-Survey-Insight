@@ -6,8 +6,8 @@ from dataclasses import dataclass, replace
 from typing import Mapping, Protocol, Sequence
 
 
-CONSERVATIVE_LABEL = "General feedback"
-CONSERVATIVE_SUMMARY = "Insufficient topic evidence is available for a more specific summary."
+CONSERVATIVE_LABEL = "기타 의견"
+CONSERVATIVE_SUMMARY = "주제를 특정할 단어가 부족합니다. 응답 원문을 확인해 주세요."
 
 
 @dataclass(frozen=True)
@@ -135,14 +135,14 @@ def _label_from_terms(terms: Sequence[str]) -> str:
 
 
 def _summary_from_keywords(keywords: Sequence[str], responses: Sequence[str]) -> str:
-    evidence = f"Evidence keywords: {', '.join(keywords[:4])}."
+    evidence = f"주요 단어: {', '.join(keywords[:4])}."
     if responses:
-        return f'{evidence} Representative response: "{_shorten(responses[0], 140)}"'
+        return f'{evidence} 대표 응답: "{_shorten(responses[0], 140)}"'
     return evidence
 
 
 def _summary_from_responses(responses: Sequence[str]) -> str:
-    return f'Representative response: "{_shorten(responses[0], 180)}"'
+    return f'대표 응답: "{_shorten(responses[0], 180)}"'
 
 
 def _terms_from_responses(responses: Sequence[str]) -> list[str]:

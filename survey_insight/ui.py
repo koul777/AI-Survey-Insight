@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 
 from .provider_config import ui_chat_presets
+from .sentiment import REVIEW_REASON_KO
 
 
 def app_html() -> str:
@@ -42,6 +43,7 @@ def app_html() -> str:
       --focus: 0 0 0 3px rgba(37, 107, 95, 0.15);
     }
     * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
     body {
       margin: 0;
       min-width: 320px;
@@ -255,7 +257,6 @@ def app_html() -> str:
       background: var(--surface-soft);
       box-shadow: var(--shadow-soft);
     }
-    .analysis-progress[hidden] { display: none; }
     .analysis-progress-meta {
       display: flex;
       align-items: center;
@@ -598,7 +599,7 @@ def app_html() -> str:
       background: #fff;
     }
     .topic-table {
-      min-width: 860px;
+      min-width: 660px;
       border-collapse: collapse;
       width: 100%;
       font-size: 13px;
@@ -620,18 +621,17 @@ def app_html() -> str:
     .topic-table .topic-name {
       color: #17212b;
       font-weight: 800;
-      min-width: 170px;
+      min-width: 150px;
     }
-    .topic-table .topic-action {
-      color: #344054;
-      min-width: 260px;
+    .topic-table .topic-keywords {
+      min-width: 110px;
     }
     .topic-table .topic-sentiment {
       min-width: 230px;
     }
     .topic-table .topic-evidence {
       color: var(--muted);
-      min-width: 220px;
+      min-width: 160px;
     }
     .sentiment-detail {
       display: grid;
@@ -832,7 +832,7 @@ def app_html() -> str:
           <p class="subtitle">토픽모델링 · 감정 신호 · 보고서 자동화</p>
         </div>
       </div>
-      <span id="apiState" class="pill">API 확인 중</span>
+      <span id="apiState" class="pill">서버 확인 중</span>
     </div>
   </header>
   <main>
@@ -841,18 +841,27 @@ def app_html() -> str:
         <div class="panel-head"><h2>분석 입력</h2></div>
         <div class="panel-body stack">
           <div class="trust-note">
-            <strong>로컬 기본 분석</strong>은 외부 AI로 텍스트를 보내지 않지만, 업로드 원본과 분석 결과는 기본적으로 로컬 <code>out/app.db</code>에 저장됩니다. 외부 AI를 선택하면 마스킹된 응답 또는 대표 의견이 provider로 전송될 수 있습니다. 결과와 처리 우선도는 자동 판정이 아니라 담당자 검토용 보조정보입니다.
+            <strong>로컬 기본 분석</strong>은 외부 AI로 텍스트를 보내지 않지만, 업로드 원본과 분석 결과는 기본적으로 로컬 <code>out/app.db</code>에 저장됩니다. 외부 AI를 선택하면 마스킹된 응답 또는 대표 의견이 그 AI 회사로 전송될 수 있습니다. 결과와 처리 우선도는 자동 판정이 아니라 담당자 검토용 보조정보입니다.
           </div>
           <div>
             <label for="projectName">프로젝트명</label>
-            <input id="projectName" type="text" value="Survey Insight Project" />
+            <input id="projectName" type="text" value="설문 자유응답 분석" />
+          </div>
+          <div>
+            <label for="surveyPeriod">조사 기간(적으면 보고서에 실립니다)</label>
+            <input id="surveyPeriod" type="text" maxlength="100" placeholder="예: 2026.11.3.~11.14." />
           </div>
           <div>
             <label for="fileInput">설문 파일</label>
             <input id="fileInput" type="file" accept=".xlsx,.xlsm,.csv,.txt" />
           </div>
           <button id="uploadBtn" class="primary">업로드</button>
-          <div id="uploadStatus" class="status"></div>
+          <div id="uploadStatus" class="status" role="status"></div>
+          <div id="sheetField" hidden>
+            <label for="sheetName">시트</label>
+            <select id="sheetName"></select>
+          </div>
+          <div id="uploadNotes" class="trust-note" hidden></div>
           <div>
             <label for="textColumn">자유응답 컬럼</label>
             <select id="textColumn" disabled></select>
@@ -879,7 +888,7 @@ def app_html() -> str:
           <div id="providerSettings" class="stack">
             <div class="trust-note"><strong>외부 전송 안내</strong><br />아래 preset은 예시이며 현재 제공을 보장하지 않습니다. 직접 모델명을 입력할 수 있습니다. API 키는 요청 중에만 사용하고 저장하지 않으며, 호출 실패 시 로컬 분석으로 돌아갑니다.</div>
             <div class="trust-note">
-              <label><input id="externalTransferConfirmed" type="checkbox" style="width:auto" /> 마스킹된 응답·대표 의견이 선택 provider로 전송될 수 있으며 조직의 위탁처리·국외 이전·보존 정책을 확인했습니다.</label>
+              <label><input id="externalTransferConfirmed" type="checkbox" style="width:auto" /> 마스킹된 응답·대표 의견이 고른 AI 회사로 전송될 수 있으며 조직의 위탁처리·국외 이전·보존 정책을 확인했습니다.</label>
             </div>
             <div id="baseUrlField">
               <label for="llmBaseUrl">Endpoint / Base URL</label>
@@ -901,10 +910,10 @@ def app_html() -> str:
               <label for="azureApiVersion">Azure API Version</label>
               <input id="azureApiVersion" type="text" autocomplete="off" value="2024-10-21" />
             </div>
-          </div>
-          <div>
-            <label for="llmApiKey">API Key</label>
-            <input id="llmApiKey" type="password" autocomplete="off" placeholder="토픽 임베딩/감정/해석 실행 시에만 전송, 저장하지 않음" />
+            <div>
+              <label for="llmApiKey">외부 AI의 API 키</label>
+              <input id="llmApiKey" type="password" autocomplete="off" placeholder="토픽 임베딩/감정/해석 실행 시에만 전송, 저장하지 않음" />
+            </div>
           </div>
           <button id="runBtn" class="primary" disabled>분석 실행</button>
           <div id="runStatus" class="status"></div>
@@ -953,17 +962,29 @@ def app_html() -> str:
           <div id="candidateTable" class="empty">분석 결과가 없습니다.</div>
         </div>
         <div id="topics" class="tab-panel">
+          <div id="topicEditStatus" class="status" role="status"></div>
           <div id="topicList" class="empty">토픽 결과가 없습니다.</div>
+          <section id="groupSection" class="dashboard-section" style="margin-top:24px" hidden>
+            <h3>집단별 응답 건수</h3>
+            <p id="groupNote"></p>
+            <div id="groupTables"></div>
+          </section>
           <section class="dashboard-section" style="margin-top:24px">
             <h3>응답별 토픽·감정 근거</h3>
-            <p>마스킹한 응답과 형태소, 부정 표현이 반영된 감정 근거를 확인합니다.</p>
+            <p>개인정보를 가린 응답과 감정 근거를 확인합니다. 엉뚱한 토픽에 든 응답은 골라서 다른 토픽이나 새 토픽으로 옮길 수 있습니다.</p>
             <div class="row">
               <label for="documentTopic">토픽</label>
               <select id="documentTopic"><option value="">전체</option></select>
               <label for="documentSentiment">감정</label>
-              <select id="documentSentiment"><option value="">전체</option><option value="positive">긍정</option><option value="neutral">중립·근거 없음</option><option value="negative">부정</option><option value="mixed">혼합</option></select>
+              <select id="documentSentiment"><option value="">전체</option><option value="positive">긍정</option><option value="neutral">중립</option><option value="unknown">판단 못함</option><option value="negative">부정</option><option value="mixed">혼합</option></select>
               <button id="documentLoadBtn" class="secondary" type="button">응답 확인</button>
             </div>
+            <div id="moveTools" class="row" hidden>
+              <label for="moveTarget">고른 응답을 옮길 곳</label>
+              <select id="moveTarget"></select>
+              <button id="moveBtn" class="secondary" type="button" disabled>옮기기</button>
+            </div>
+            <div id="moveStatus" class="status" role="status"></div>
             <div id="documentRows" role="region" aria-label="응답별 분석 결과" aria-live="polite" class="empty">분석 후 응답을 확인할 수 있습니다.</div>
             <div class="row"><button id="documentPrev" class="secondary" type="button" disabled>이전</button><span id="documentPage"></span><button id="documentNext" class="secondary" type="button" disabled>다음</button></div>
           </section>
@@ -976,22 +997,25 @@ def app_html() -> str:
             </div>
             <button id="historyRefreshBtn" class="secondary" type="button">새로고침</button>
           </div>
-          <div class="trust-note">분석 결과 삭제 시 해당 run과 생성된 export 파일을 정리합니다. 원본 삭제는 연결된 모든 run과 export도 함께 삭제합니다. 내려받아 복사한 파일은 자동으로 삭제되지 않습니다.</div>
+          <div class="trust-note">분석 결과를 지우면 그 결과와 만들어 둔 보고서 파일이 함께 지워집니다. 원본을 지우면 그 파일로 한 분석과 보고서가 모두 지워집니다. 내려받아 복사한 파일은 자동으로 삭제되지 않습니다.</div>
           <div id="historyList" class="empty">최근 분석 이력을 확인 중입니다.</div>
         </div>
       </section>
     </div>
   </main>
   <script>
-    const state = { datasetId: null, profile: null, runId: null, recommendation: null, historyLoaded: false };
+    const state = { datasetId: null, profile: null, runId: null, recommendation: null, historyLoaded: false, reviewStatusByRun: {} };
     let analysisProgressTimer = null;
     let analysisProgressStartedAt = 0;
     let documentOffset = 0;
     let documentRequestVersion = 0;
+    let groupRequestVersion = 0;
     const $ = (id) => document.getElementById(id);
     const fmt = (value) => value === null || value === undefined || value === "" ? "-" : String(value);
-    const pct = (value) => `${Math.round((Number(value) || 0) * 100)}%`;
+    // 정수로 반올림하면 네 감정의 합이 102%로 보이기도 해 소수 첫째 자리까지 쓴다.
+    const pct = (value) => `${Math.round((Number(value) || 0) * 1000) / 10}%`;
     const MODEL_OPTIONS = __MODEL_OPTIONS__;
+    const REVIEW_REASONS = __REVIEW_REASONS__;
 
     document.querySelectorAll(".tab").forEach((button) => {
       button.addEventListener("click", () => {
@@ -999,18 +1023,34 @@ def app_html() -> str:
       });
     });
 
-    $("uploadBtn").addEventListener("click", uploadDataset);
+    $("uploadBtn").addEventListener("click", () => uploadDataset());
+    $("sheetName").addEventListener("change", () => uploadDataset($("sheetName").value));
     $("runBtn").addEventListener("click", runAnalysis);
     $("excelBtn").addEventListener("click", () => createExport("excel"));
     $("wordBtn").addEventListener("click", () => createExport("word"));
     $("powerpointBtn").addEventListener("click", () => createExport("powerpoint"));
     $("reviewBtn").addEventListener("click", recordHumanReview);
+    $("topicList").addEventListener("click", (event) => {
+      const button = event.target.closest("button");
+      if (!button) return;
+      if (button.dataset.renameTopic) renameTopic(button.dataset.renameTopic);
+      if (button.dataset.mergeTopic) mergeTopic(button.dataset.mergeTopic);
+      if (button.dataset.excludeTopic) excludeTopic(button.dataset.excludeTopic);
+    });
+    $("recommendationExplanation").addEventListener("click", (event) => {
+      const button = event.target.closest("button[data-candidate]");
+      if (!button) return;
+      if (!window.confirm("이 대안으로 바꿀까요? 토픽 이름을 고쳤다면 그 수정은 옮겨지지 않습니다.")) return;
+      editTopics("select_candidate", { candidate_id: button.dataset.candidate }, "고른 대안으로 바꿨습니다.");
+    });
     $("historyRefreshBtn").addEventListener("click", () => loadRecentProjects(true));
     $("documentLoadBtn").addEventListener("click", () => loadDocuments(0));
     $("documentTopic").addEventListener("change", () => loadDocuments(0));
     $("documentSentiment").addEventListener("change", () => loadDocuments(0));
     $("documentPrev").addEventListener("click", () => loadDocuments(Math.max(0, documentOffset - 25)));
     $("documentNext").addEventListener("click", () => loadDocuments(documentOffset + 25));
+    $("documentRows").addEventListener("change", () => { $("moveBtn").disabled = !pickedDocuments().length; });
+    $("moveBtn").addEventListener("click", moveResponses);
     $("llmProvider").addEventListener("change", updateProviderSettings);
     $("llmModelSelect").addEventListener("change", syncModelSelection);
 
@@ -1023,10 +1063,10 @@ def app_html() -> str:
       try {
         const res = await fetch("/health");
         if (!res.ok) throw new Error("health failed");
-        $("apiState").textContent = "API 정상";
+        $("apiState").textContent = "서버 연결됨";
         $("apiState").className = "pill";
       } catch (err) {
-        $("apiState").textContent = "API 오류";
+        $("apiState").textContent = "서버 연결 안 됨: 프로그램이 켜져 있는지 확인하세요";
         $("apiState").className = "pill warn";
       }
     }
@@ -1037,9 +1077,10 @@ def app_html() -> str:
         const ready = !!(capabilities.local_embeddings || {}).available;
         $("localEmbeddings").disabled = !ready;
         $("localEmbeddings").checked = ready;
+        prepareLocalModel();
         $("localModelStatus").textContent = ready
           ? "Multilingual E5 준비 완료. 문장의 의미를 이 PC에서 분석하며 응답을 외부에 전송하지 않습니다."
-          : "기본 형태소 토픽모델을 사용할 수 있습니다. 의미 모델은 README의 1회 설치 후 활성화됩니다.";
+          : "의미 모델이 설치되지 않아 같은 낱말이 나오는 응답끼리만 묶습니다. 문장으로 쓴 응답은 주제가 섞이기 쉬우니 README의 '로컬 의미 모델 설치'를 한 번 해 두는 것을 권합니다.";
       } catch (error) {
         $("localModelStatus").textContent = "형태소 기반 토픽모델을 사용합니다.";
       }
@@ -1070,13 +1111,22 @@ def app_html() -> str:
       }
     }
 
-    async function uploadDataset() {
+    async function uploadDataset(sheetName = "") {
       const file = $("fileInput").files[0];
       if (!file) return setStatus("uploadStatus", "파일을 선택하세요.", "error");
+      // 올리기에 실패하면 앞 파일로 분석이 돌거나 앞 결과가 새 파일 것처럼 보이지 않게 먼저 비운다.
+      state.datasetId = null;
+      state.profile = null;
+      $("runBtn").disabled = true;
+      $("uploadNotes").hidden = true;
+      if (!sheetName) $("sheetField").hidden = true;
+      clearCurrentRun();
+      clearProfile();
       setBusy("uploadBtn", true);
       setStatus("uploadStatus", "업로드 중", "");
       try {
-        const url = `/datasets/upload?filename=${encodeURIComponent(file.name)}`;
+        const sheet = sheetName ? `&sheet_name=${encodeURIComponent(sheetName)}` : "";
+        const url = `/datasets/upload?filename=${encodeURIComponent(file.name)}${sheet}`;
         const res = await fetch(url, {
           method: "POST",
           headers: { "Content-Type": file.type || "application/octet-stream" },
@@ -1085,23 +1135,21 @@ def app_html() -> str:
         const payload = await readJson(res);
         state.datasetId = payload.dataset_id;
         state.profile = payload.profile;
-        state.runId = null;
-        state.recommendation = null;
-        resetAnalysisProgress();
         renderProfile(payload.profile);
-        setStatus("uploadStatus", `업로드 완료: ${payload.profile.row_count}행, ${payload.profile.column_count}컬럼`, "ok");
+        setStatus("uploadStatus", `업로드 완료: ${file.name}, ${payload.profile.row_count}행, ${payload.profile.column_count}컬럼. 자유응답 컬럼을 확인하고 분석 실행을 누르세요.`, "ok");
         $("runBtn").disabled = false;
-        $("excelBtn").disabled = true;
-        $("wordBtn").disabled = true;
-        $("powerpointBtn").disabled = true;
-        $("reviewBtn").disabled = true;
-        setStatus("reviewStatus", "분석 후 담당자 검토를 기록하세요.", "");
-        $("downloadLinks").innerHTML = "";
+        activateTab("profile");
+        prepareLocalModel();
       } catch (err) {
         setStatus("uploadStatus", err.message, "error");
       } finally {
         setBusy("uploadBtn", false);
       }
+    }
+
+    // 열을 고르는 동안 의미 모델을 읽어 둔다. 실패해도 분석할 때 다시 읽으므로 알리지 않는다.
+    function prepareLocalModel() {
+      if (state.datasetId && $("localEmbeddings").checked) fetch("/local-embeddings/prepare", { method: "POST" }).catch(() => {});
     }
 
     async function runAnalysis() {
@@ -1110,6 +1158,8 @@ def app_html() -> str:
       if (selectedProvider && !$("externalTransferConfirmed").checked) {
         return setStatus("runStatus", "외부 AI로 전송될 수 있는 데이터와 조직 정책을 확인한 뒤 체크해 주세요.", "error");
       }
+      clearCurrentRun();
+      const requestedDataset = state.datasetId;
       setBusy("runBtn", true);
       $("runBtn").textContent = "분석 중…";
       $("runBtn").setAttribute("aria-busy", "true");
@@ -1118,7 +1168,8 @@ def app_html() -> str:
       try {
         const body = {
           dataset_id: state.datasetId,
-          project_name: $("projectName").value || "Survey Insight Project",
+          project_name: $("projectName").value.trim() || "설문 자유응답 분석",
+          survey_period: $("surveyPeriod").value.trim() || null,
           text_column: $("textColumn").value || null,
           group_columns: Array.from($("groupColumns").selectedOptions).map((option) => option.value),
           local_embeddings: $("localEmbeddings").checked,
@@ -1137,6 +1188,11 @@ def app_html() -> str:
           body: JSON.stringify(body)
         });
         const payload = await readJson(res);
+        if (requestedDataset !== state.datasetId) {
+          resetAnalysisProgress();
+          setStatus("runStatus", "분석하는 동안 다른 파일을 올려 앞 결과는 표시하지 않았습니다. 분석 이력에서 볼 수 있습니다.", "");
+          return;
+        }
         state.runId = payload.run_id;
         state.recommendation = payload.recommendation;
         renderRecommendation(payload.recommendation);
@@ -1144,7 +1200,7 @@ def app_html() -> str:
         activateTab("recommendation");
         const privacyCount = Number(payload.privacy_review_flag_count || 0);
         const privacyMessage = privacyCount ? ` · 개인정보 문맥 검토 필요 ${privacyCount}건` : "";
-        setStatus("runStatus", `분석 완료: ${payload.recommendation.mode}, N=${payload.recommendation.valid_response_count}${privacyMessage}`, "ok");
+        setStatus("runStatus", `분석 완료: ${payload.recommendation.mode}, 유효 ${payload.recommendation.sentiment_summary?.analysis_unit === "context_segment" ? "맥락 구간" : "응답"} ${payload.recommendation.valid_response_count}건${privacyMessage}`, "ok");
         $("excelBtn").disabled = false;
         $("wordBtn").disabled = false;
         $("powerpointBtn").disabled = false;
@@ -1155,7 +1211,7 @@ def app_html() -> str:
         failAnalysisProgress();
         setStatus("runStatus", err.message, "error");
       } finally {
-        setBusy("runBtn", false);
+        $("runBtn").disabled = !state.datasetId;
         $("runBtn").textContent = "분석 실행";
         $("runBtn").removeAttribute("aria-busy");
       }
@@ -1174,6 +1230,8 @@ def app_html() -> str:
         const payload = await readJson(res);
         const a = document.createElement("a");
         a.className = "download-link";
+        a.dataset.type = type;
+        $("downloadLinks").querySelectorAll(`[data-type="${type}"]`).forEach((old) => old.remove());
         a.href = payload.download_url;
         a.textContent = type === "excel" ? "Excel 다운로드" : type === "word" ? "Word 다운로드" : "PowerPoint 다운로드";
         $("downloadLinks").appendChild(a);
@@ -1185,6 +1243,13 @@ def app_html() -> str:
     }
 
     function renderProfile(profile) {
+      const sheets = profile.sheet_names || [];
+      $("sheetField").hidden = sheets.length < 2;
+      $("sheetName").innerHTML = "";
+      sheets.forEach((name) => $("sheetName").appendChild(new Option(name, name, false, name === profile.sheet_name)));
+      const notes = profile.warnings || [];
+      $("uploadNotes").hidden = notes.length === 0;
+      $("uploadNotes").textContent = notes.join(" ");
       $("profileSummary").innerHTML = [
         metric("행", profile.row_count),
         metric("컬럼", profile.column_count),
@@ -1193,8 +1258,10 @@ def app_html() -> str:
       ].join("");
       const textSelect = $("textColumn");
       textSelect.innerHTML = "";
-      const textCandidates = profile.recommended_text_columns.length ? profile.recommended_text_columns : profile.columns;
-      textCandidates.forEach((column) => textSelect.appendChild(new Option(`${column.column_name} (${column.text_score})`, column.column_name)));
+      // 추천이 틀릴 수 있으므로 추천 열을 위에 두고 나머지 열도 모두 고를 수 있게 한다.
+      const recommendedNames = new Set(profile.recommended_text_columns.map((column) => column.column_name));
+      [...profile.recommended_text_columns, ...profile.columns.filter((column) => !recommendedNames.has(column.column_name))]
+        .forEach((column) => textSelect.appendChild(new Option(recommendedNames.has(column.column_name) ? `${column.column_name} (추천)` : column.column_name, column.column_name)));
       textSelect.disabled = false;
       const groupSelect = $("groupColumns");
       groupSelect.innerHTML = "";
@@ -1210,7 +1277,7 @@ def app_html() -> str:
       const rows = profile.columns.map((column) => `
         <tr>
           <td>${escapeHtml(column.column_name)}</td>
-          <td>${escapeHtml(column.detected_type)}</td>
+          <td>${escapeHtml(columnTypeLabel(column.detected_type))}</td>
           <td>${column.confidence}</td>
           <td>${column.text_score}</td>
           <td>${pct(column.missing_rate)}</td>
@@ -1220,10 +1287,32 @@ def app_html() -> str:
       $("profileTable").className = "table-wrap";
       $("profileTable").innerHTML = `
         <table>
-          <thead><tr><th>컬럼</th><th>타입</th><th>신뢰도</th><th>TextScore</th><th>결측</th><th>근거</th></tr></thead>
+          <thead><tr><th>컬럼</th><th>종류</th><th>판단 확신도</th><th>자유응답 점수</th><th>빈칸 비율</th><th>근거</th></tr></thead>
           <tbody>${rows}</tbody>
         </table>
       `;
+    }
+
+    function columnTypeLabel(type) {
+      return {
+        "Free-text Response": "자유응답",
+        "Free-text Candidate": "자유응답일 수 있음",
+        "Categorical Metadata": "그룹(부서·직급 등)",
+        "Identifier": "번호·식별자",
+        "Timestamp": "날짜·시각",
+        "Scale": "척도 점수",
+        "Noise/Empty": "빈 열",
+      }[type] || type;
+    }
+
+    function reviewStatusLabel(status) {
+      return {
+        not_reviewed: "아직 검토하지 않음",
+        approved: "검토 완료",
+        reviewed: "검토 완료",
+        changes_pending_review: "검토 뒤 고쳐서 다시 검토 필요",
+        changes_requested: "수정 필요",
+      }[status] || status;
     }
 
     async function recordHumanReview() {
@@ -1231,7 +1320,7 @@ def app_html() -> str:
       const reviewer = window.prompt("검토자 이름 또는 내부 식별자를 입력하세요.", "");
       if (!reviewer || !reviewer.trim()) return;
       const notes = window.prompt("검토 메모를 입력하세요. 자동 라벨·대표 응답·개인정보를 확인했는지 기록하세요.", "") || "";
-      const confirmed = window.confirm("현재 권장 토픽 수, 라벨, 대표 응답과 개인정보 표시를 검토 완료로 기록할까요?");
+      const confirmed = window.confirm("현재 토픽 수, 토픽 이름, 대표 응답과 개인정보 표시를 검토 완료로 기록할까요?");
       if (!confirmed) return;
       setBusy("reviewBtn", true);
       try {
@@ -1321,7 +1410,7 @@ def app_html() -> str:
       $("recommendationSummary").innerHTML = [
         metric("모드", rec.mode),
         metric(rec.sentiment_summary?.analysis_unit === "context_segment" ? "유효 맥락 구간" : "유효 응답", rec.valid_response_count),
-        metric(rec.recommended.params?.diagnostics_status === "invalidated_by_user_edit" ? "현재 토픽 수" : "권장 토픽 수", `${rec.recommended.topic_count}개`),
+        metric(rec.recommended.params?.diagnostics_status === "invalidated_by_user_edit" ? "현재 토픽 수" : rec.recommended.params?.selected_by_user ? "고른 토픽 수" : "권장 토픽 수", `${rec.recommended.topic_count}개`),
         metric("대안", `${wider} / ${detailed}`)
       ].join("");
       renderRecommendationExplanation(rec);
@@ -1373,7 +1462,8 @@ def app_html() -> str:
       const analysisUnit = rec.sentiment_summary?.analysis_unit === "context_segment" ? "맥락 구간" : "응답";
       const engine = engineLabel((recommended.params || {}).engine || "unknown");
       const reviewRequired = (recommended.params || {}).result_quality_status === "review_required";
-      const recommendationLabel = invalidated ? "사용자 편집안 · 미평가" : reviewRequired ? "품질 검토 필요 후보" : "권장안";
+      const chosen = !invalidated && recommended.params?.selected_by_user;
+      const recommendationLabel = invalidated ? "사용자 편집안 · 미평가" : chosen ? "담당자가 고른 안" : reviewRequired ? "품질 검토 필요 후보" : "권장안";
       const priorityTopics = [...topics]
         .sort((a, b) => priorityScore(b) - priorityScore(a));
       $("recommendationExplanation").innerHTML = `
@@ -1396,9 +1486,9 @@ def app_html() -> str:
           </section>
 
           <section class="decision-grid">
-            ${decisionCard("wide", "더 적게 묶으면", rec.wider ? `${rec.wider.topic_count}개 대안` : "대안 없음", "서로 다른 의견이 한 바구니에 섞일 수 있어 담당 부서와 조치 방향을 나누기 어렵습니다.")}
+            ${decisionCard("wide", "더 적게 묶으면", rec.wider ? `${rec.wider.topic_count}개 대안` : "대안 없음", "서로 다른 의견이 한 바구니에 섞일 수 있어 담당 부서와 조치 방향을 나누기 어렵습니다.", rec.wider)}
             ${decisionCard("recommended", recommendationLabel, `${topicCount}개`, invalidated ? "사용자가 토픽 구성을 변경했습니다. 편집 후 품질은 다시 평가되지 않았으므로 대표 응답과 분포를 검토하세요." : reviewRequired ? "자동 품질 기준을 충족하지 못했습니다. 대표 응답과 다른 후보를 비교하기 전에는 확정값으로 사용하지 마세요." : "응답끼리는 비슷하게 묶이고 토픽끼리는 비교적 구분되어 담당자가 이름을 붙이고 읽기 쉬운 균형점입니다.")}
-            ${decisionCard("detailed", "더 잘게 나누면", rec.detailed ? `${rec.detailed.topic_count}개 대안` : "대안 없음", "세부 차이는 더 보이지만 비슷한 이야기가 쪼개져 전체 흐름을 파악하기 어려울 수 있습니다.")}
+            ${decisionCard("detailed", "더 잘게 나누면", rec.detailed ? `${rec.detailed.topic_count}개 대안` : "대안 없음", "세부 차이는 더 보이지만 비슷한 이야기가 쪼개져 전체 흐름을 파악하기 어려울 수 있습니다.", rec.detailed)}
           </section>
 
           ${sentimentOverview(rec)}
@@ -1407,6 +1497,7 @@ def app_html() -> str:
             <p class="eyebrow">토픽 수를 정한 이유</p>
             <h3>${invalidated ? "사용자 편집 후 품질 점수는 다시 평가되지 않았습니다" : "구조 관문·복합 평가·가중치 민감도·재표본 진단을 함께 봤습니다"}</h3>
             <p>${escapeHtml(reason)}</p>
+            <details><summary>점수 자세히 보기(분석을 아는 사람이 확인할 때)</summary>
             <div class="score-grid">
               ${scoreCard("군집 품질 종합점수", metrics.stability, "분리도·키워드 동시출현·크기 균형을 결합한 휴리스틱이며 통계적 안정성이 아닙니다")}
               ${scoreCard("토픽 해석 가능성 점수", metrics.coherence, "UMass 방식의 휴리스틱입니다. 드문 단어는 평활 때문에 높게 나올 수 있어 보정 진단과 함께 읽으세요")}
@@ -1420,12 +1511,12 @@ def app_html() -> str:
               ${metrics.weight_acceptability !== undefined ? scoreCard("가중치 시나리오 선정률", metrics.weight_acceptability, "기본 가중치를 각각 50~150% 범위에서 바꾸고 재정규화한 512개 시나리오 중 같은 후보가 선택된 비율입니다. 정확도 확률이 아닙니다") : ""}
               ${metrics.bootstrap_gate_pass_rate !== undefined ? scoreCard("Bootstrap 구조 관문 통과율", metrics.bootstrap_gate_pass_rate, "현재 토픽 배정에 조건부로 응답을 500회 복원추출했을 때 최소 크기와 포함률 관문을 유지한 비율입니다. 통계적 검정력이 아닙니다") : ""}
               ${metrics.resampling_stability !== undefined ? scoreCard("부분표본 일치도", metrics.resampling_stability, "선정 후보를 80% 층화 부분표본으로 5회 다시 적합한 ARI 평균이며 권장 점수에는 포함되지 않습니다") : ""}
-            </div>
+            </div></details>
           </section>
 
           <section class="dashboard-section">
             <p class="eyebrow">우선 확인할 토픽</p>
-            <h3>전체 토픽을 처리 우선도 신호순으로 정렬</h3>
+            <h3>응답이 많고 급하다는 표현이 많은 토픽부터</h3>
             <div class="priority-list">
               ${priorityTopics.length ? priorityTopics.map(priorityCard).join("") : `<div class="empty">표시할 토픽이 없습니다.</div>`}
             </div>
@@ -1433,8 +1524,8 @@ def app_html() -> str:
 
           <section class="dashboard-section">
             <p class="eyebrow">전체 토픽 표</p>
-            <h3>${reviewRequired ? "검토 필요 후보의 모든 토픽" : "권장안의 모든 토픽"}</h3>
-            <p>위 카드와 같은 토픽을 표 형태로 다시 정리했습니다. 빠르게 비교할 때 사용하세요.</p>
+            <h3>${invalidated ? "고친 뒤의 모든 토픽" : chosen ? "고른 안의 모든 토픽" : reviewRequired ? "검토 필요 후보의 모든 토픽" : "권장안의 모든 토픽"}</h3>
+            <p>위 카드의 토픽을 건수와 감정만 모아 견줍니다.</p>
             ${topicTable(topics)}
           </section>
 
@@ -1448,12 +1539,13 @@ def app_html() -> str:
       `;
     }
 
-    function decisionCard(kind, label, value, text) {
+    function decisionCard(kind, label, value, text, candidate = null) {
       return `
         <article class="decision-card ${kind}">
           <p class="eyebrow">${escapeHtml(label)}</p>
           <h3>${escapeHtml(value)}</h3>
           <p>${escapeHtml(text)}</p>
+          ${candidate ? `<button class="secondary" type="button" data-candidate="${escapeAttr(candidate.candidate_id)}">이 대안으로 바꾸기</button>` : ""}
         </article>
       `;
     }
@@ -1468,19 +1560,51 @@ def app_html() -> str:
       return `<section class="dashboard-section"><p class="eyebrow">전체 응답의 감정 분포</p>
         <h3>토픽 분석과 함께 ${count}개 ${isChat ? "맥락 구간" : "응답"}의 감정을 분석했습니다</h3>
         ${isChat ? `<p>원문 메시지 ${Number(summary.source_message_count || 0)}개를 묶은 구간 기준입니다. 사람 수나 개별 메시지 수가 아니며, 혼합 감정에는 여러 발화자의 의견이 포함될 수 있습니다.</p>` : ""}
-        ${sentimentCounts(summary.label_counts || {}, count)}
-        <p>감정 근거 포함률 ${pct(summary.evidence_coverage)} · 사전 근거 없음 ${Number(summary.no_evidence_count || 0)}건. 중립에는 감정을 판단할 근거가 없는 응답도 포함됩니다.</p>
-        ${summary.needs_review_count !== undefined ? `<p>문맥 검토 필요 ${Number(summary.needs_review_count)}건. 응답별 근거에서 검토 사유를 확인할 수 있습니다.</p>` : ""}
+        ${sentimentCounts(summary.label_counts || {}, count, summary.no_evidence_count)}
+        <p>'판단 못함'은 감정 낱말이 없어 긍정·부정을 가르지 못한 응답이며, 불만이 없다는 뜻이 아닙니다. 감정 낱말이 있는 응답은 ${pct(summary.evidence_coverage)}입니다.</p>
+        ${summary.needs_review_count !== undefined ? `<p>문맥 검토 필요 ${Number(summary.context_review_count ?? summary.needs_review_count)}건. ${summary.context_review_count === undefined ? "이전 결과라 감정 낱말이 없는 응답도 들어 있습니다." : "인용·가정처럼 원문을 다시 볼 응답이며,"} 까닭은 '분석 결과' 탭의 응답별 근거에 있습니다.</p>` : ""}
         <details><summary>전처리·감정사전 확인</summary><p>${escapeHtml(diagnostics.tokenizer || "")} · 내장 감정사전 ${Number(lexicon.entry_count || 0)}항목 · v${escapeHtml(lexicon.version || "")}</p>
         <p>규칙 버전 ${escapeHtml(lexicon.rules_version || "이전 버전")} · 무응답 ${Number(diagnostics.no_opinion_count || 0)}건 · 주제 단어 없음 ${Number(diagnostics.empty_topic_vocabulary_count || 0)}건 · 동일 문장 반복 ${Number(diagnostics.duplicate_response_count || 0)}건</p></details></section>`;
     }
 
-    function sentimentCounts(counts, total) {
-      return `<div class="sentiment-bars" aria-label="감정별 응답 수">${["positive", "neutral", "negative", "mixed"].map(label => {
-        const count = Math.max(0, Number(counts[label] || 0));
+    // 감정 낱말이 없는 응답을 중립으로 보이면 불만이 없다는 뜻으로 읽힌다. 나눠 세지 않은 옛 결과는 합쳐 적는다.
+    function sentimentCounts(counts, total, unknown) {
+      const split = unknown !== undefined && unknown !== null;
+      const rows = [["positive", "긍정", counts.positive], ["neutral", split ? "중립" : "중립·판단 못함", (counts.neutral || 0) - (split ? unknown : 0)],
+        ...(split ? [["neutral", "판단 못함", unknown]] : []), ["negative", "부정", counts.negative], ["mixed", "긍정/부정 혼재", counts.mixed]];
+      return `<div class="sentiment-bars" aria-label="감정별 응답 수">${rows.map(([label, name, value]) => {
+        const count = Math.max(0, Number(value || 0));
         const width = Math.max(0, Math.min(100, count / Math.max(1, total) * 100));
-        return `<div class="sentiment-meter"><span>${escapeHtml(sentimentLabel(label))}</span><div class="sentiment-meter-track" aria-hidden="true"><div class="sentiment-meter-fill ${label}" style="width:${width}%"></div></div><span>${count}건 · ${Math.round(width)}%</span></div>`;
+        return `<div class="sentiment-meter"><span>${escapeHtml(name)}</span><div class="sentiment-meter-track" aria-hidden="true"><div class="sentiment-meter-fill ${label}" style="width:${width}%"></div></div><span>${count}건 · ${pct(width / 100)}</span></div>`;
       }).join("")}</div>`;
+    }
+
+    // 그룹 컬럼을 골랐을 때만 보인다. 워드의 '응답자 특성별 토픽'과 같은 표다.
+    async function loadGroupTables() {
+      const version = ++groupRequestVersion;
+      $("groupSection").hidden = true;
+      if (!state.runId) return;
+      try {
+        const { tables, note } = await readJson(await fetch(`/model-runs/${encodeURIComponent(state.runId)}/groups`));
+        if (version !== groupRequestVersion || !tables.length) return;
+        $("groupNote").textContent = note;
+        $("groupTables").innerHTML = tables.map((table) => `<h4>${escapeHtml(table.group_column)}</h4><div class="table-wrap"><table>
+          <thead><tr><th>토픽</th>${table.groups.map((group) => `<th>${escapeHtml(group)}</th>`).join("")}<th>합계</th></tr></thead>
+          <tbody>${table.topics.map((topic) => `<tr><td>${escapeHtml(topic.topic_id)} ${escapeHtml(topic.label)}</td>${topic.cells.map((cell) => `<td>${groupCell(cell)}</td>`).join("")}<td>${Number(topic.count)}</td></tr>`).join("")}</tbody></table></div>`).join("");
+        $("groupSection").hidden = false;
+      } catch (error) {
+        if (version !== groupRequestVersion) return;
+        $("groupNote").textContent = "집단별 표를 불러오지 못했습니다. 같은 표가 워드와 엑셀 보고서에 있습니다.";
+        $("groupTables").innerHTML = "";
+        $("groupSection").hidden = false;
+      }
+    }
+
+    function groupCell(cell) {
+      if (cell.hidden) return "<small>숨김</small>";
+      const share = cell.share === null ? "" : ` (${Math.round(cell.share * 100)}%)`;
+      const complaint = cell.negative_band === "절반 이상" ? "<br><small>부정 절반 이상</small>" : "";
+      return `${Number(cell.count)}${share}${complaint}`;
     }
 
     async function loadDocuments(offset = 0) {
@@ -1500,12 +1624,17 @@ def app_html() -> str:
           const sentiment = item.sentiment || {};
           const assignment = item.assignment || {};
           const evidence = (sentiment.evidence_spans || []).map(e => `${e.text}${e.negated ? " (부정 표현 반영)" : ""}`).join(" · ");
-          const sentimentName = item.is_no_opinion ? "무응답 제외" : sentiment.polarity_label ? sentimentLabel(sentiment.polarity_label) : "미분석";
+          const sentimentName = item.is_no_opinion ? "무응답 제외" : sentiment.evidence_status === "no_match" ? "판단 못함" : sentiment.polarity_label ? sentimentLabel(sentiment.polarity_label) : "미분석";
           const reviewReasons = (sentiment.review_reasons || []).map(sentimentReviewReason).join(" · ");
+          const doubtful = sentiment.needs_review && (sentiment.review_reasons || []).join() !== "no_dictionary_evidence";
           const sourceRows = item.source_row_indices || [];
-          const source = payload.analysis_unit === "context_segment" ? `구간 ${Number(item.row_index)}<br><small>${sourceRows.length ? `원본 행 ${escapeHtml(sourceRows.join(", "))}` : "이전 결과: 원본 행 미기록"}</small>` : Number(item.row_index);
-          return `<tr><td>${source}<br>${escapeHtml(assignment.topic_id || "제외")}</td><td>${escapeHtml(item.redacted_text)}<br><small>${escapeHtml((item.topic_tokens || []).join(" · "))}</small></td><td>${escapeHtml(sentimentName)}${sentiment.needs_review ? " · 감정 검토 필요" : ""}<br>${escapeHtml(evidence || "사전 근거 없음")}${reviewReasons ? `<br><small>${escapeHtml(reviewReasons)}</small>` : ""}</td><td>${assignment.probability !== undefined ? Number(assignment.probability).toFixed(2) : "—"}${assignment.needs_review ? " · 토픽 검토 필요" : ""}</td></tr>`;
+          const source = payload.analysis_unit === "context_segment" ? `구간 ${Number(item.row_index)}<br><small>${sourceRows.length ? `원본 행 ${escapeHtml(sourceRows.join(", "))}` : "이전 결과: 원본 행 미기록"}</small>` : `${Number(item.row_index)}번째 응답${item.source_row ? `<br><small>원본 파일 ${Number(item.source_row)}행</small>` : ""}`;
+          const place = item.is_no_opinion ? "무응답" : assignment.topic_id === "OUTLIER" ? "미분류" : assignment.topic_id || "뺀 토픽";
+          const pick = item.is_no_opinion ? "" : `<label><input type="checkbox" data-document="${escapeAttr(item.document_id)}" aria-label="${escapeAttr(item.row_index)}번째 응답 고르기"> 고르기</label>`;
+          return `<tr><td>${pick}${source}<br>${escapeHtml(place)}</td><td>${escapeHtml(item.redacted_text)}<br><small>${escapeHtml((item.topic_tokens || []).join(" · "))}</small></td><td>${escapeHtml(sentimentName)}${doubtful ? " · 감정 검토 필요" : ""}<br>${escapeHtml(evidence)}${reviewReasons ? `<br><small>${escapeHtml(reviewReasons)}</small>` : ""}</td><td>${assignment.probability !== undefined ? Number(assignment.probability).toFixed(2) : "—"}${assignment.needs_review ? " · 토픽 검토 필요" : ""}</td></tr>`;
         }).join("")}</tbody></table>` : `<p class="empty">선택한 조건에 해당하는 응답이 없습니다.</p>`;
+        $("moveTools").hidden = !payload.items.some((item) => !item.is_no_opinion);
+        $("moveBtn").disabled = true;
         $("documentPage").textContent = `${payload.total ? offset + 1 : 0}–${Math.min(payload.total, offset + 25)} / ${payload.total}건 · 소속도는 정확도 확률이 아닙니다.`;
         $("documentPrev").disabled = offset === 0;
         $("documentNext").disabled = offset + 25 >= payload.total;
@@ -1514,8 +1643,34 @@ def app_html() -> str:
       }
     }
 
+    function pickedDocuments() {
+      return [...$("documentRows").querySelectorAll("input[data-document]:checked")].map((box) => box.dataset.document);
+    }
+
+    async function moveResponses() {
+      const payload = { document_ids: pickedDocuments() };
+      const target = $("moveTarget").value;
+      if (!payload.document_ids.length) return;
+      if (target === "NEW") {
+        const label = window.prompt("새 토픽의 이름을 적어 주세요.");
+        if (!label || !label.trim()) return;
+        payload.new_label = label.trim();
+      } else payload.topic_id = target;
+      const topic = $("documentTopic").value;
+      const offset = documentOffset;
+      setStatus("moveStatus", "옮기는 중", "");
+      const moved = await editTopics("move_responses", payload, `응답 ${payload.document_ids.length}건을 옮겼습니다.`);
+      if (moved === undefined) return;
+      setStatus("moveStatus", $("topicEditStatus").textContent, moved ? "ok" : "error");
+      if (!moved) return;
+      // 보던 자리로 돌아가 이어서 고칠 수 있게 한다.
+      if ([...$("documentTopic").options].some((option) => option.value === topic)) $("documentTopic").value = topic;
+      await loadDocuments(offset);
+      if (offset && !$("documentRows").querySelector("tr")) await loadDocuments(offset - 25);
+    }
+
     function sentimentReviewReason(code) {
-      return ({degraded_tokenizer: "형태소 대체 분석", quoted_judgment: "인용된 평가", uncertain_or_question: "의문·판단 유보", possible_irony: "반어 가능성", no_dictionary_evidence: "감정사전 근거 없음", hypothetical: "가정·조건 표현", desired_state: "희망·요청 상태", reported_proposition: "간접화법 평가"})[code] || code;
+      return REVIEW_REASONS[code] || code;
     }
 
     function scoreCard(label, value, description) {
@@ -1540,7 +1695,7 @@ def app_html() -> str:
               <h4>${escapeHtml(topic.topic_id)} ${escapeHtml(topic.label)}</h4>
               <div class="meta-line">
                 <span class="pill">${escapeHtml(topic.count)}건 · ${pct(topic.share)}</span>
-                <span class="pill ${tone === "negative" ? "warn" : ""}">${escapeHtml(sentimentLabel(topic.sentiment_label))} · 처리 우선도 ${Number(topic.urgency_score || 0).toFixed(2)}</span>
+                <span class="pill ${tone === "negative" ? "warn" : ""}">${escapeHtml(topicSentimentLabel(topic))} · 처리 우선도 ${Number(topic.urgency_score || 0).toFixed(2)}</span>
               </div>
             </div>
             <p>${escapeHtml(topic.plain_language_summary || topic.summary || "")}</p>
@@ -1553,6 +1708,8 @@ def app_html() -> str:
     }
 
     function sentimentDetail(topic, compact = false) {
+      const counts = topic.sentiment_distribution || {};
+      if (compact && Object.keys(counts).length) return `<div class="sentiment-detail">${sentimentCounts(counts, topic.count, topic.sentiment_unknown_count)}</div>`;
       const tone = sentimentTone(topic.sentiment_label);
       const score = Number(topic.sentiment_score || 0);
       const urgency = Math.max(0, Math.min(1, Number(topic.urgency_score || 0)));
@@ -1560,16 +1717,15 @@ def app_html() -> str:
       const urgencyWidth = Math.round(urgency * 100);
       const evidence = (topic.sentiment_evidence || []).slice(0, compact ? 4 : 6);
       const plain = topic.sentiment_plain_language || sentimentFallback(topic);
-      const scoreText = score > 0.05 ? `긍정 어휘 신호 ${score.toFixed(2)}` : score < -0.05 ? `부정 어휘 신호 ${score.toFixed(2)}` : `중립 신호 ${score.toFixed(2)}`;
+      const scoreText = score > 0.05 ? `긍정 어휘 신호 ${score.toFixed(2)}` : score < -0.05 ? `부정 어휘 신호 ${score.toFixed(2)}` : `어느 쪽도 뚜렷하지 않음 ${score.toFixed(2)}`;
       return `
         <div class="sentiment-detail">
           <div class="meta-line">
-            <span class="pill ${tone === "negative" ? "warn" : ""}">${escapeHtml(sentimentLabel(topic.sentiment_label))}</span>
+            <span class="pill ${tone === "negative" ? "warn" : ""}">${escapeHtml(topicSentimentLabel(topic))}</span>
             <span class="pill">${escapeHtml(sentimentMethodLabel(topic.sentiment_method))}</span>
           </div>
           <p>${escapeHtml(plain)}</p>
-          ${topic.sentiment_review_count ? `<p>감정 문맥 검토 필요 ${Number(topic.sentiment_review_count)}건 · 원문 확인 후 대응 방향을 정하세요.</p>` : ""}
-          ${topic.sentiment_distribution && Object.keys(topic.sentiment_distribution).length ? `<p>응답별 사전 분석 분포</p>${sentimentCounts(topic.sentiment_distribution, topic.count)}` : ""}
+          ${topic.sentiment_distribution && Object.keys(topic.sentiment_distribution).length ? `<p>응답별 사전 분석 분포</p>${sentimentCounts(topic.sentiment_distribution, topic.count, topic.sentiment_unknown_count)}` : ""}
           <div class="sentiment-bars">
             <div class="sentiment-meter">
               <span>어휘 극성 신호</span>
@@ -1592,8 +1748,6 @@ def app_html() -> str:
       const rows = topics.map((topic) => {
         const tone = sentimentTone(topic.sentiment_label);
         const rep = (topic.representative_responses || [])[0] || "";
-        const managerText = topic.plain_language_summary || topic.summary || "";
-        const action = topic.suggested_action || "";
         const keywords = (topic.keywords || []).slice(0, 5).join(", ");
         return `
           <tr>
@@ -1601,15 +1755,11 @@ def app_html() -> str:
               ${escapeHtml(topic.topic_id)} ${escapeHtml(topic.label)}
               <div class="meta-line">
                 <span class="pill">${escapeHtml(topic.count)}건 · ${pct(topic.share)}</span>
-                <span class="pill ${tone === "negative" ? "warn" : ""}">${escapeHtml(sentimentLabel(topic.sentiment_label))}</span>
+                <span class="pill ${tone === "negative" ? "warn" : ""}">${escapeHtml(topicSentimentLabel(topic))}</span>
               </div>
             </td>
-            <td>${escapeHtml(keywords || "-")}</td>
+            <td class="topic-keywords">${escapeHtml(keywords || "-")}</td>
             <td class="topic-sentiment">${sentimentDetail(topic, true)}</td>
-            <td class="topic-action">
-              <strong>해석</strong><br>${escapeHtml(managerText || "-")}
-              ${action ? `<br><strong>다음 행동</strong><br>${escapeHtml(action)}` : ""}
-            </td>
             <td class="topic-evidence">${rep ? escapeHtml(shorten(rep, 140)) : "-"}</td>
           </tr>
         `;
@@ -1620,9 +1770,8 @@ def app_html() -> str:
             <thead>
               <tr>
                 <th>분야</th>
-                <th>핵심어</th>
+                <th>주요 단어</th>
                 <th>감정 신호 상세</th>
-                <th>담당자용 설명</th>
                 <th>대표 의견</th>
               </tr>
             </thead>
@@ -1637,10 +1786,10 @@ def app_html() -> str:
     }
 
     function sentimentFallback(topic) {
-      const label = sentimentLabel(topic.sentiment_label);
+      const label = topicSentimentLabel(topic);
       const evidence = (topic.sentiment_evidence || []).slice(0, 3).join(", ");
       const suffix = evidence ? ` 근거 표현은 ${evidence}입니다.` : " 뚜렷한 근거 표현은 많지 않습니다.";
-      return `${label} 방향으로 분류했고 처리 우선도는 ${Number(topic.urgency_score || 0).toFixed(2)}입니다.${suffix}`;
+      return `감정 방향은 '${label}'이고 처리 우선도는 ${Number(topic.urgency_score || 0).toFixed(2)}입니다.${suffix}`;
     }
 
     function sentimentMethodLabel(method) {
@@ -1657,6 +1806,12 @@ def app_html() -> str:
     function sentimentTone(label) {
       const value = String(label || "neutral").toLowerCase();
       return ["positive", "negative", "mixed"].includes(value) ? value : "neutral";
+    }
+
+    // 중립이 가장 많은 토픽은 대개 감정 낱말이 없는 응답이 많은 것이라 '중립'으로 적지 않는다.
+    function topicSentimentLabel(topic) {
+      const tone = sentimentTone(topic.sentiment_label);
+      return tone === "neutral" ? "감정 뚜렷하지 않음" : sentimentLabel(tone);
     }
 
     function sentimentLabel(label) {
@@ -1694,6 +1849,7 @@ def app_html() -> str:
     }
 
     function renderTopics(topics) {
+      loadGroupTables();
       documentRequestVersion++;
       documentOffset = 0;
       $("documentRows").className = "empty";
@@ -1701,7 +1857,10 @@ def app_html() -> str:
       $("documentPage").textContent = "";
       $("documentPrev").disabled = true;
       $("documentNext").disabled = true;
-      $("documentTopic").innerHTML = `<option value="">전체</option>${topics.map(topic => `<option value="${escapeAttr(topic.topic_id)}">${escapeHtml(topic.label)}</option>`).join("")}<option value="OUTLIER">미배정</option>`;
+      $("moveTools").hidden = true;
+      setStatus("moveStatus", "", "");
+      $("moveTarget").innerHTML = `${topics.map(topic => `<option value="${escapeAttr(topic.topic_id)}">${escapeHtml(topic.topic_id)} ${escapeHtml(topic.label)}</option>`).join("")}<option value="NEW">새 토픽 만들기</option><option value="OUTLIER">미분류</option>`;
+      $("documentTopic").innerHTML = `<option value="">전체</option>${topics.map(topic => `<option value="${escapeAttr(topic.topic_id)}">${escapeHtml(topic.label)}</option>`).join("")}<option value="OUTLIER">미분류</option>`;
       if (!topics.length) {
         $("topicList").className = "empty";
         $("topicList").textContent = "토픽 결과가 없습니다.";
@@ -1713,8 +1872,8 @@ def app_html() -> str:
           <div class="row">
             <h3>${escapeHtml(topic.topic_id)} ${escapeHtml(topic.label)}</h3>
             <span class="pill">${topic.count}건 · ${pct(topic.share)}</span>
-            <span class="pill ${topic.sentiment_label === "negative" ? "warn" : ""}">${escapeHtml(topic.sentiment_label || "neutral")} · 처리 우선도 ${Number(topic.urgency_score || 0).toFixed(2)}</span>
-            <span class="pill">${escapeHtml(topic.sentiment_method || "unknown")}</span>
+            <span class="pill ${topic.sentiment_label === "negative" ? "warn" : ""}">${escapeHtml(topicSentimentLabel(topic))} · 처리 우선도 ${Number(topic.urgency_score || 0).toFixed(2)}</span>
+            <span class="pill">${escapeHtml(sentimentMethodLabel(topic.sentiment_method))}</span>
           </div>
           <p>${escapeHtml(topic.summary)}</p>
           ${topic.plain_language_summary ? `<h4>쉽게 읽는 해석</h4><p class="plain-note">${escapeHtml(topic.plain_language_summary)}</p>` : ""}
@@ -1723,8 +1882,73 @@ def app_html() -> str:
           <p>${escapeHtml((topic.keywords || []).join(", "))}</p>
           ${topic.sentiment_evidence && topic.sentiment_evidence.length ? `<p>감정 근거: ${escapeHtml(topic.sentiment_evidence.join(", "))}</p>` : ""}
           <ol class="reps">${(topic.representative_responses || []).map((rep) => `<li>${escapeHtml(rep)}</li>`).join("")}</ol>
+          <div class="row">
+            <button class="secondary" type="button" data-rename-topic="${escapeAttr(topic.topic_id)}">이름 바꾸기</button>
+            <button class="secondary" type="button" data-merge-topic="${escapeAttr(topic.topic_id)}">다른 토픽과 합치기</button>
+            <button class="secondary" type="button" data-exclude-topic="${escapeAttr(topic.topic_id)}">토픽 전체 빼기</button>
+          </div>
         </article>
       `).join("");
+    }
+
+    async function editTopics(editType, payload, doneMessage) {
+      if (!state.runId) return;
+      const runId = state.runId;
+      setStatus("topicEditStatus", "고치는 중", "");
+      try {
+        const result = await readJson(await fetch(`/model-runs/${encodeURIComponent(runId)}/edits`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ edit_type: editType, payload, user_id: "담당자" })
+        }));
+        if (runId !== state.runId) return;
+        state.recommendation = result.recommendation;
+        renderRecommendation(result.recommendation);
+        renderTopics(result.topics || []);
+        // 고치기 전 보고서를 이미 나눠 줬다면, 둘을 견줘 숨긴 소수 집단의 건수를 알아낼 수 있다.
+        const replaced = $("downloadLinks").children.length ? " 앞서 나눠 준 보고서가 있으면 새것으로 바꿔 주세요. 둘을 견주면 숨긴 집단의 건수가 드러날 수 있습니다." : "";
+        $("downloadLinks").innerHTML = "";
+        const review = (result.human_review || {}).status;
+        if (review === "changes_pending_review") setStatus("reviewStatus", "토픽을 고쳐 검토 기록이 풀렸습니다. 다시 검토를 기록하세요.", "");
+        setStatus("topicEditStatus", `${doneMessage} 보고서는 다시 생성해야 바뀐 내용이 들어갑니다.${replaced}`, "ok");
+        return true;
+      } catch (err) {
+        setStatus("topicEditStatus", `고치지 못했습니다. ${err.message}`, "error");
+        return false;
+      }
+    }
+
+    function currentTopics() {
+      return state.recommendation?.recommended?.topics || [];
+    }
+
+    function renameTopic(topicId) {
+      const topic = currentTopics().find((item) => item.topic_id === topicId);
+      if (!topic) return;
+      const label = window.prompt("새 토픽 이름을 입력하세요.", topic.label);
+      if (!label || !label.trim() || label.trim() === topic.label) return;
+      editTopics("rename_topic", { topic_id: topicId, label: label.trim() }, "토픽 이름을 바꿨습니다.");
+    }
+
+    function mergeTopic(topicId) {
+      const topics = currentTopics();
+      const topic = topics.find((item) => item.topic_id === topicId);
+      const others = topics.filter((item) => item.topic_id !== topicId);
+      if (!topic || !others.length) return setStatus("topicEditStatus", "합칠 다른 토픽이 없습니다.", "error");
+      const answer = window.prompt(`'${topic.label}'와 합칠 토픽 번호를 입력하세요.\n${others.map((item) => `${item.topic_id} ${item.label} (${item.count}건)`).join("\n")}`, others[0].topic_id);
+      if (!answer) return;
+      const other = others.find((item) => item.topic_id.toLowerCase() === answer.trim().toLowerCase());
+      if (!other) return setStatus("topicEditStatus", `${answer.trim()} 토픽이 없습니다. T01 같은 번호를 입력해 주세요.`, "error");
+      const label = window.prompt("합친 토픽의 이름을 입력하세요.", `${topic.label}, ${other.label}`);
+      if (!label || !label.trim()) return;
+      editTopics("merge_topics", { source_topic_ids: [topicId, other.topic_id], target_label: label.trim() }, "두 토픽을 합쳤습니다.");
+    }
+
+    function excludeTopic(topicId) {
+      const topic = currentTopics().find((item) => item.topic_id === topicId);
+      if (!topic) return;
+      if (!window.confirm(`'${topic.label}' ${topic.count}건을 결과에서 뺄까요? 뺀 응답은 미분류로 세고, 남은 토픽의 비율을 다시 계산합니다. 되돌리려면 다시 분석해야 합니다.`)) return;
+      editTopics("exclude_topic", { topic_id: topicId }, "토픽을 결과에서 뺐습니다.");
     }
 
     function normalizeRecentProjects(payload) {
@@ -1749,15 +1973,16 @@ def app_html() -> str:
         const topicCount = firstValue(record, ["topic_count", "recommended_topic_count"], record.recommendation?.recommended?.topic_count || null);
         const reviewStatus = firstValue(record, ["human_review_status"], "not_reviewed");
         const runId = firstValue(record, ["run_id", "id"], null);
+        if (runId) state.reviewStatusByRun[runId] = reviewStatus;
         const datasetName = firstValue(record, ["dataset_name", "source_name", "filename"], null);
         const summary = firstValue(record, ["summary", "description"], "");
         const meta = [
           formatDate(createdAt),
           datasetName,
           mode ? `모드 ${mode}` : null,
-          validCount !== null ? `N=${validCount}` : null,
-          topicCount !== null ? `토픽 ${topicCount}` : null,
-          `검토 ${reviewStatus}`,
+          validCount !== null ? `유효 응답 ${validCount}건` : null,
+          topicCount !== null ? `토픽 ${topicCount}개` : null,
+          `검토: ${reviewStatusLabel(reviewStatus)}`,
           runId ? `Run ${runId}` : null
         ].filter(Boolean);
         return `
@@ -1786,15 +2011,19 @@ def app_html() -> str:
 
     async function openHistoricalRun(runId) {
       if (!runId) return;
+      const reviewStatus = state.reviewStatusByRun[runId] || "not_reviewed";
       setStatus("historyStatus", "결과를 불러오는 중", "");
       try {
         const recommendation = await readJson(
           await fetch(`/model-runs/${encodeURIComponent(runId)}/recommendation?compact=true`)
         );
+        clearCurrentRun();
         state.runId = runId;
         state.recommendation = recommendation;
         renderRecommendation(recommendation);
         renderTopics(recommendation.recommended?.topics || []);
+        setStatus("runStatus", "분석 이력에서 연 결과를 보고 있습니다.", "");
+        setStatus("reviewStatus", `담당자 검토: ${reviewStatusLabel(reviewStatus)}`, reviewStatus === "approved" ? "ok" : "");
         $("excelBtn").disabled = false;
         $("wordBtn").disabled = false;
         $("powerpointBtn").disabled = false;
@@ -1808,14 +2037,14 @@ def app_html() -> str:
 
     async function deleteRun(runId, title) {
       if (!runId) return;
-      const confirmed = window.confirm(`'${title || "이 분석"}'의 분석 결과와 서버가 생성한 export 파일을 삭제할까요? 업로드 원본은 남습니다. 이 작업은 되돌릴 수 없습니다.`);
+      const confirmed = window.confirm(`'${title || "이 분석"}'의 분석 결과와 서버에 만들어 둔 보고서 파일을 삭제할까요? 업로드 원본은 남습니다. 이 작업은 되돌릴 수 없습니다.`);
       if (!confirmed) return;
       try {
         await readJson(await fetch(`/model-runs/${encodeURIComponent(runId)}`, { method: "DELETE" }));
         if (state.runId === runId) clearCurrentRun();
         state.historyLoaded = false;
         await loadRecentProjects(true);
-        setStatus("historyStatus", "분석 결과와 연결된 export 파일을 삭제했습니다.", "ok");
+        setStatus("historyStatus", "분석 결과와 만들어 둔 보고서 파일을 삭제했습니다.", "ok");
       } catch (err) {
         setStatus("historyStatus", `삭제하지 못했습니다. ${err.message}`, "error");
       }
@@ -1823,7 +2052,7 @@ def app_html() -> str:
 
     async function deleteDatasetWithRuns(datasetId, title) {
       if (!datasetId) return;
-      const confirmed = window.confirm(`'${title || "이 프로젝트"}'의 업로드 원본, 연결된 모든 분석 결과와 서버 export 파일을 함께 삭제할까요? 내려받은 파일은 삭제되지 않으며 이 작업은 되돌릴 수 없습니다.`);
+      const confirmed = window.confirm(`'${title || "이 프로젝트"}'의 업로드 원본, 연결된 모든 분석 결과와 서버에 만들어 둔 보고서 파일을 함께 삭제할까요? 내려받은 파일은 삭제되지 않으며 이 작업은 되돌릴 수 없습니다.`);
       if (!confirmed) return;
       try {
         await readJson(await fetch(`/datasets/${encodeURIComponent(datasetId)}?delete_runs=true`, { method: "DELETE" }));
@@ -1836,7 +2065,7 @@ def app_html() -> str:
         }
         state.historyLoaded = false;
         await loadRecentProjects(true);
-        setStatus("historyStatus", "업로드 원본과 연결된 분석·export 파일을 삭제했습니다.", "ok");
+        setStatus("historyStatus", "업로드 원본과 연결된 분석, 보고서 파일을 삭제했습니다.", "ok");
       } catch (err) {
         setStatus("historyStatus", `삭제하지 못했습니다. ${err.message}`, "error");
       }
@@ -1851,6 +2080,25 @@ def app_html() -> str:
       $("reviewBtn").disabled = true;
       $("downloadLinks").innerHTML = "";
       setStatus("reviewStatus", "분석 후 담당자 검토를 기록하세요.", "");
+      resetAnalysisProgress();
+      setStatus("runStatus", "", "");
+      $("recommendationSummary").innerHTML = "";
+      $("recommendationExplanation").innerHTML = "";
+      $("candidateTable").className = "empty";
+      $("candidateTable").textContent = "분석 결과가 없습니다.";
+      renderTopics([]);
+      setStatus("topicEditStatus", "", "");
+      $("documentRows").textContent = "분석 후 응답을 확인할 수 있습니다.";
+    }
+
+    function clearProfile() {
+      $("profileSummary").innerHTML = "";
+      $("profileTable").className = "empty";
+      $("profileTable").textContent = "업로드된 데이터가 없습니다.";
+      $("textColumn").innerHTML = "";
+      $("groupColumns").innerHTML = "";
+      $("textColumn").disabled = true;
+      $("groupColumns").disabled = true;
     }
 
     function setHistoryEmpty(message) {
@@ -1965,7 +2213,11 @@ def app_html() -> str:
       try { payload = text ? JSON.parse(text) : {}; } catch (_) {}
       if (!res.ok) {
         const detail = typeof payload.detail === "object" ? payload.detail?.message : payload.detail;
-        const safeMessage = res.status === 404
+        // 서버가 만든 한국어 안내만 그대로 보여 주고, 그 밖의 오류 원문은 숨긴다.
+        const guide = [400, 404].includes(res.status) && typeof detail === "string" && /[가-힣]/.test(detail) ? detail : "";
+        const safeMessage = guide
+          ? guide
+          : res.status === 404
           ? "요청한 데이터를 찾을 수 없습니다."
           : res.status === 409
             ? (detail || "연결된 데이터가 있어 현재 요청을 완료할 수 없습니다.")
@@ -1996,4 +2248,5 @@ def app_html() -> str:
   </script>
 </body>
 </html>"""
-    return html.replace("__MODEL_OPTIONS__", json.dumps(ui_chat_presets(), ensure_ascii=False))
+    return (html.replace("__MODEL_OPTIONS__", json.dumps(ui_chat_presets(), ensure_ascii=False))
+            .replace("__REVIEW_REASONS__", json.dumps(REVIEW_REASON_KO, ensure_ascii=False)))

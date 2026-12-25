@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import json
 import os
-import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
 from typing import Sequence
@@ -14,6 +13,7 @@ from .provider_config import (
     DEFAULT_AZURE_API_VERSION,
     GEMINI_API_BASE_URL,
     OPENAI_EMBEDDINGS_URL,
+    explain_failure,
     provider_config,
 )
 
@@ -41,10 +41,10 @@ def embed_texts_with_provider(
         return None
     if not api_key:
         return _unavailable(
-            f"{_provider_display(provider_name)} Provider가 선택되었지만 API Key가 없어 의미 임베딩 토픽모델링은 실행하지 않았습니다."
+            f"{_provider_display(provider_name)}를 골랐지만 API 키가 없어 의미 임베딩 토픽모델링은 실행하지 않았습니다."
         )
     if _looks_like_placeholder_key(api_key):
-        return _unavailable("테스트 또는 예시 API Key로 보여 의미 임베딩 토픽모델링은 실행하지 않았습니다.")
+        return _unavailable("테스트 또는 예시 API 키로 보여 의미 임베딩 토픽모델링은 실행하지 않았습니다.")
     if provider_name == "claude":
         return _unavailable("Claude는 별도 임베딩 API를 제공하지 않아 로컬 토픽모델 후보만 사용했습니다.")
 
@@ -63,7 +63,7 @@ def embed_texts_with_provider(
         )
     except Exception as exc:
         return _unavailable(
-            f"{_provider_display(provider_name)} 임베딩 토픽모델링에 실패해 로컬 토픽모델만 사용했습니다: {_safe_error(exc)}"
+            f"{_provider_display(provider_name)} 임베딩 토픽모델링에 실패해 로컬 토픽모델만 사용했습니다. {explain_failure(exc)}."
         )
 
 
@@ -223,11 +223,3 @@ def _provider_display(provider_name: str) -> str:
         "custom": "OpenAI-compatible",
         "openai_compatible": "OpenAI-compatible",
     }.get(provider_name, provider_name)
-
-
-def _safe_error(exc: Exception) -> str:
-    if isinstance(exc, urllib.error.HTTPError):
-        return f"HTTP {exc.code}"
-    if isinstance(exc, urllib.error.URLError):
-        return "network error"
-    return exc.__class__.__name__

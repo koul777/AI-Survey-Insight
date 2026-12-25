@@ -24,7 +24,7 @@ class EmbeddingsProviderTests(unittest.TestCase):
         self.assertIsNotNone(result)
         assert result is not None
         self.assertEqual(result.source, "embedding_unavailable")
-        self.assertTrue(any("예시 API Key" in warning for warning in result.warnings))
+        self.assertTrue(any("예시 API 키" in warning for warning in result.warnings))
 
     def test_gemini_embeddings_are_requested_with_clustering_task(self) -> None:
         calls: list[tuple[str, str, dict[str, object]]] = []

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field, is_dataclass
+from dataclasses import dataclass, field, fields, is_dataclass
 from datetime import datetime, timezone
 from typing import Any
 from uuid import uuid4
@@ -14,6 +14,10 @@ def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+class InputError(ValueError):
+    """담당자가 고칠 수 있는 입력 문제. 문구를 그대로 화면에 보여 주므로 원인과 할 일을 한국어로 적는다."""
+
+
 @dataclass
 class TableData:
     headers: list[str]
@@ -21,6 +25,10 @@ class TableData:
     sheet_name: str | None = None
     header_row_index: int = 0
     source_name: str | None = None
+    # 원본 파일에서 각 행이 있던 위치(1부터). 제목행과 빈 행을 포함해 센다.
+    source_rows: list[int] = field(default_factory=list)
+    sheet_names: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -46,6 +54,7 @@ class DatasetProfile:
     columns: list[ColumnProfile]
     recommended_text_columns: list[ColumnProfile]
     warnings: list[str] = field(default_factory=list)
+    sheet_names: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -62,6 +71,7 @@ class TextDocument:
     topic_tokens: list[str] = field(default_factory=list)
     sentiment: dict[str, Any] = field(default_factory=dict)
     topic_exclusion_reason: str | None = None
+    source_row: int | None = None
 
 
 @dataclass
@@ -87,6 +97,12 @@ class Topic:
     sentiment_evidence_coverage: float = 0.0
     sentiment_distribution_method: str = "document_lexicon"
     sentiment_review_count: int = 0
+    # 위 건수 가운데 감정 낱말이 없다는 것 말고는 다시 볼 까닭이 없는 응답. 문맥을 다시 볼 응답과 나눠 알린다.
+    sentiment_no_evidence_count: int = 0
+    # 분포의 중립 가운데 감정 낱말이 없어 가르지 못한 응답. '판단 못함'으로 따로 적는다. None은 나눠 세지 않은 옛 결과다.
+    sentiment_unknown_count: int | None = None
+    # 토픽을 빼거나 합친 뒤 남은 배정만으로 비율을 다시 계산했는지.
+    share_after_edit: bool = False
 
 
 @dataclass
@@ -162,9 +178,15 @@ class AnalysisPackage:
     created_at: str = field(default_factory=utc_now)
 
 
+_PLAIN_TYPES = {str, int, float, bool}
+
+
 def to_jsonable(value: Any) -> Any:
+    if value is None or type(value) in _PLAIN_TYPES:
+        return value
     if is_dataclass(value):
-        return {k: to_jsonable(v) for k, v in asdict(value).items()}
+        # asdict는 전체를 한 번 더 깊은 복사한다. 필드를 바로 훑으면 같은 결과가 나온다.
+        return {field.name: to_jsonable(getattr(value, field.name)) for field in fields(value)}
     if isinstance(value, dict):
         return {str(k): to_jsonable(v) for k, v in value.items()}
     if isinstance(value, (list, tuple)):

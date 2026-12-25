@@ -7,7 +7,7 @@ from datetime import datetime
 from typing import Any
 
 from .models import ColumnProfile, DatasetProfile, TableData, new_id
-from .preprocessing import is_no_opinion, normalize_text
+from .preprocessing import is_no_opinion, mask_pii, normalize_text
 
 HEADER_TEXT_KEYWORDS = {
     "의견",
@@ -26,7 +26,7 @@ HEADER_TEXT_KEYWORDS = {
     "free text",
     "메시지",
 }
-IDENTIFIER_KEYWORDS = {"id", "email", "e-mail", "이메일", "사번", "직번", "참여자", "성명", "이름", "전화"}
+IDENTIFIER_KEYWORDS = {"id", "번호", "연번", "순번", "email", "e-mail", "이메일", "사번", "직번", "참여자", "성명", "이름", "전화"}
 TIME_KEYWORDS = {"일시", "시간", "응답일", "제출", "timestamp", "date", "time"}
 METADATA_KEYWORDS = {"성별", "연령", "직종", "근속", "부서", "직급", "지역", "소속"}
 LIKERT_WORDS = {"매우 그렇다", "그렇다", "보통", "아니다", "전혀 아니다", "만족", "불만족"}
@@ -40,7 +40,7 @@ def profile_table(table: TableData, dataset_id: str | None = None) -> DatasetPro
         key=lambda col: col.text_score,
         reverse=True,
     )
-    warnings: list[str] = []
+    warnings: list[str] = list(table.warnings)
     if not recommended:
         warnings.append("자유응답 후보 컬럼을 찾지 못했습니다.")
     return DatasetProfile(
@@ -52,6 +52,7 @@ def profile_table(table: TableData, dataset_id: str | None = None) -> DatasetPro
         columns=columns,
         recommended_text_columns=recommended,
         warnings=warnings,
+        sheet_names=list(table.sheet_names),
     )
 
 
@@ -62,7 +63,7 @@ def profile_column(column_name: str, values: list[Any]) -> ColumnProfile:
     unique_rate = len(set(non_empty)) / max(1, len(non_empty))
     text_score, signals, reasons = compute_text_score(column_name, non_empty, missing_rate, unique_rate)
     detected_type, confidence = detect_column_type(column_name, non_empty, text_score, missing_rate, unique_rate)
-    sample_values = non_empty[:5]
+    sample_values = [mask_pii(value)[0] for value in non_empty[:5]]
     return ColumnProfile(
         column_name=column_name,
         detected_type=detected_type,
@@ -138,7 +139,10 @@ def detect_column_type(
     header = column_name.lower()
     if missing_rate > 0.98:
         return "Noise/Empty", 0.95
-    if _contains_keyword(header, IDENTIFIER_KEYWORDS):
+    # "시간외근무 관련 의견"처럼 머리글에 시간·이메일이 있어도 값이 문장이면 서술형이다.
+    if text_score >= 0.70 and _sentence_likeness(non_empty) >= 0.30:
+        return "Free-text Response", text_score
+    if _is_identifier_header(header) or _looks_sequential(non_empty):
         return "Identifier", 0.90
     if _contains_keyword(header, TIME_KEYWORDS) or _looks_timestamp(non_empty):
         return "Timestamp", 0.85
@@ -151,6 +155,20 @@ def detect_column_type(
     if 0.50 <= text_score < 0.70:
         return "Free-text Candidate", text_score
     return "Noise/Empty" if not non_empty else "Categorical Metadata", 0.55
+
+
+def _is_identifier_header(header: str) -> bool:
+    # "id"는 영문 낱말 안에도 들어 있어("candidate") 따로 떨어져 있을 때만 식별자로 본다.
+    if re.search(r"(?<![a-z])id(?![a-z])", header):
+        return True
+    return _contains_keyword(header, IDENTIFIER_KEYWORDS - {"id"}) > 0
+
+
+def _looks_sequential(values: list[str]) -> bool:
+    """1, 2, 3처럼 줄마다 다른 번호. 그룹으로 쓰면 응답마다 집단이 하나씩 생긴다."""
+    if len(values) < 10 or len(set(values)) != len(values):
+        return False
+    return all(re.fullmatch(r"[A-Za-z]{0,4}[-_]?\d+", value) for value in values)
 
 
 def _contains_keyword(text: str, keywords: set[str]) -> float:

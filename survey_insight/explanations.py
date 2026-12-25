@@ -37,12 +37,19 @@ ENGINE_LABELS = {
 }
 
 
+TOKENIZER_LABELS = {
+    "kiwi_noun_extractor": "Kiwi 형태소 분석기의 명사 추출",
+    "konlpy_okt_noun_extractor": "Okt 형태소 분석기의 명사 추출",
+    "regex_keyword_fallback": "두 글자 이상 낱말 나누기(대체 방식)",
+}
+
+
 def apply_plain_language_explanations(recommendation: Recommendation) -> Recommendation:
     """Attach non-technical Korean explanations to a recommendation tree."""
 
     recommendation.plain_language_summary = _recommendation_summary(recommendation)
     recommendation.topic_count_explanation = _topic_count_explanation(recommendation)
-    recommendation.methodology_plain_language = _methodology_explanation(recommendation)
+    recommendation.methodology_plain_language = methodology_explanation(recommendation)
     recommendation.quality_warnings = _quality_warnings(recommendation)
     for candidate in recommendation.candidates:
         for topic in candidate.topics:
@@ -110,14 +117,14 @@ def _topic_count_explanation(recommendation: Recommendation) -> str:
     )
 
 
-def _methodology_explanation(recommendation: Recommendation) -> str:
+def methodology_explanation(recommendation: Recommendation) -> str:
     tokenizer = recommendation.recommended.params.get("tokenizer", "regex_keyword_fallback")
     engine = recommendation.recommended.params.get("engine", "unknown")
     embedding_model = recommendation.recommended.params.get("embedding_model")
     embedding_text = f" 의미 임베딩 모델은 {embedding_model}입니다." if embedding_model else ""
     return (
         "분석은 무응답과 개인정보 단서를 먼저 정리한 뒤, 한국어 키워드를 뽑고 여러 토픽 후보를 만들어 비교하는 순서로 진행됩니다. "
-        f"이번 권장안은 {ENGINE_LABELS.get(engine, engine)} 결과이며, 키워드 추출 방식은 {tokenizer}입니다. "
+        f"이 결과는 {ENGINE_LABELS.get(engine, engine)} 결과이며, 키워드 추출 방식은 {TOKENIZER_LABELS.get(tokenizer, tokenizer)}입니다. "
         f"{embedding_text}"
         "가중치 시나리오 선정률과 bootstrap 구조 관문 통과율은 선택 민감도와 표본 변동성을 보여주는 진단값입니다. "
         "정확도, p-value 또는 통계적 검정력이 아니며 최종 의사결정에는 대표 의견 원문을 함께 확인해야 합니다."
@@ -143,19 +150,42 @@ def _topic_summary(topic: Topic) -> str:
     keywords = _join_keywords(topic.keywords[:4])
     share = f"{topic.share:.1%}"
     if keywords:
+        basis = "현재 남은 토픽 배정" if topic.share_after_edit else "전체 유효 응답"
         return (
             f"이 토픽은 {keywords} 같은 표현이 함께 나온 응답 묶음입니다. "
-            f"전체 유효 응답 중 {share}, {topic.count}건을 차지합니다."
+            f"{basis} 중 {share}, {topic.count}건을 차지합니다."
         )
     return f"이 토픽은 비슷한 표현을 가진 응답 {topic.count}건을 묶은 결과입니다."
 
 
+def sentiment_breakdown(distribution: dict[str, int], unknown: int | None) -> list[tuple[str, int]]:
+    """화면과 보고서에 적을 감정별 건수. 감정 낱말이 없는 응답을 중립으로 적으면 불만이 없다는 뜻으로 읽힌다."""
+    neutral = distribution.get("neutral", 0)
+    split = [("중립·판단 못함", neutral)] if unknown is None else [("중립", neutral - unknown), ("판단 못함", unknown)]
+    return [("긍정", distribution.get("positive", 0)), *split,
+            ("부정", distribution.get("negative", 0)), ("혼합", distribution.get("mixed", 0))]
+
+
+def _doubtful_count(topic: Topic) -> int:
+    """인용·가정처럼 문맥을 다시 볼 응답. 감정 낱말이 없을 뿐인 "과정을 늘려 주세요"는 세지 않는다."""
+    return max(0, topic.sentiment_review_count - topic.sentiment_no_evidence_count)
+
+
 def _topic_action(topic: Topic) -> str:
-    if topic.sentiment_review_count:
-        return (
-            f"이 토픽의 {topic.sentiment_review_count}건은 감정 문맥 검토가 필요합니다. "
-            "인용·가정·요청 여부와 실제 화자의 평가를 원문에서 먼저 확인한 뒤 대응 방향을 정하세요."
-        )
+    doubtful = _doubtful_count(topic)
+    if not doubtful:
+        return _action_by_sentiment(topic)
+    caution = (
+        f"이 토픽의 {doubtful}건은 감정 문맥 검토가 필요합니다. "
+        "인용·가정·요청 여부와 실제 화자의 평가를 원문에서 먼저 확인한 뒤 대응 방향을 정하세요."
+    )
+    # 잘못 읽은 긍정을 널리 알리지 않도록, 긍정 묶음이거나 그런 응답이 3분의 1 이상이면 원문 확인만 안내한다.
+    if topic.sentiment_label == "positive" or doubtful * 3 >= topic.count:
+        return caution
+    return f"{_action_by_sentiment(topic)} {caution}"
+
+
+def _action_by_sentiment(topic: Topic) -> str:
     if topic.urgency_score >= 0.5:
         return "처리 우선도 신호가 높으므로 담당 부서가 대표 의견을 먼저 읽고 단기 조치가 필요한 항목을 분리하세요."
     if topic.sentiment_label == "negative":
@@ -177,13 +207,12 @@ def _sentiment_summary(topic: Topic) -> str:
     evidence = _join_keywords(topic.sentiment_evidence[:4])
     evidence_text = f" 근거 단어는 {evidence}입니다." if evidence else ""
     distribution = topic.sentiment_distribution
-    counts_text = (f" 응답별 긍정 {distribution.get('positive', 0)}건, 부정 {distribution.get('negative', 0)}건, "
-                   f"혼합 {distribution.get('mixed', 0)}건, 중립 {distribution.get('neutral', 0)}건입니다.") if distribution else ""
-    review_text = (
-        f" 이 중 {topic.sentiment_review_count}건은 감정 문맥 검토가 필요하므로 실제 평가로 확정하지 마세요."
-        if topic.sentiment_review_count else ""
-    )
-    return f"{label_text}{counts_text}{review_text} 처리 우선도는 {topic.urgency_score:.2f}입니다.{evidence_text}"
+    counts = ", ".join(f"{label} {count}건" for label, count in sentiment_breakdown(distribution, topic.sentiment_unknown_count))
+    counts_text = f" 응답별로 {counts}입니다." if distribution else ""
+    plain_text = " '판단 못함'은 감정 낱말이 없는 응답이라 원문을 읽어야 압니다." if topic.sentiment_unknown_count else ""
+    doubtful = _doubtful_count(topic)
+    review_text = f" {doubtful}건은 감정 문맥 검토가 필요하므로 실제 평가로 확정하지 마세요." if doubtful else ""
+    return f"{label_text}{counts_text}{plain_text}{review_text}{evidence_text}"
 
 
 def _candidate_engine_summary(recommendation: Recommendation) -> str:

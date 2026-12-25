@@ -18,13 +18,14 @@ from sklearn.feature_extraction.text import CountVectorizer
 from survey_insight.cli import create_demo_workbook
 from survey_insight.edits import apply_edit
 from survey_insight.embeddings import EmbeddingResult
-from survey_insight.exports import export_excel, export_powerpoint, export_word
+from survey_insight.exports import COLUMN_LABELS, export_excel, export_powerpoint, export_word
 from survey_insight.models import CandidateSolution, TextDocument, Topic, TopicAssignment
 from survey_insight.pipeline import analyze_file
 from survey_insight.preprocessing import (
     detect_privacy_review_flags,
     is_no_opinion,
     mask_pii,
+    preprocess_documents,
     tokenize_keywords,
     tokenizer_source,
 )
@@ -35,6 +36,7 @@ from survey_insight.topics import (
     _build_bertopic_candidate,
     _class_tfidf_scores,
     _cluster,
+    _coarse_topic_counts,
     _coherence,
     _count_vectorize,
     _fit_nmf,
@@ -44,6 +46,7 @@ from survey_insight.topics import (
     _topic_counts_for_analysis,
     _silhouette,
     _select_recommended,
+    recommend_topics,
     topic_policy,
 )
 
@@ -144,6 +147,23 @@ class PipelineTests(unittest.TestCase):
             self.assertEqual(counts, sorted(set(counts)))
         self.assertTrue({1, 2, 3}.issubset(_topic_counts_for_analysis(47_709, (1, 30))))
         self.assertEqual(_topic_counts_for_analysis(100, (4, 10)), list(range(4, 11)))
+
+    def test_lda_is_compared_at_fewer_topic_counts_when_meaning_is_available(self) -> None:
+        texts = [f"{a} {b} {c}" for a in ("승진", "급여", "주차", "교육") for b in ("기준", "공간", "강의", "수당", "자리")
+                 for c in ("공개", "부족", "개선")]
+        documents = preprocess_documents([{"의견": text} for text in texts], "의견")
+        fitted: dict[bool, list[int]] = {}
+        for local in (False, True):
+            vectors = np.random.default_rng(0).normal(size=(len(texts), 16))
+            result = EmbeddingResult(vectors / np.linalg.norm(vectors, axis=1, keepdims=True), "local_sentence_transformer", "m", [])
+            with patch("survey_insight.topics.embed_texts_locally", return_value=result), patch(
+                "survey_insight.topics._fit_lda", return_value=None
+            ) as fit, patch("survey_insight.topics.grouping_space", return_value=vectors[:, :10]):
+                recommend_topics(documents, local_embeddings=local)
+            fitted[local] = [call.args[1] for call in fit.call_args_list]
+        self.assertEqual(fitted[False], list(range(1, 11)))
+        self.assertEqual(fitted[True], _coarse_topic_counts(fitted[False]))
+        self.assertLessEqual(len(fitted[True]), 8)
 
     def test_minibatch_nmf_recovers_large_sparse_topic_structure(self) -> None:
         from scipy.sparse import csr_matrix
@@ -337,12 +357,12 @@ class PipelineTests(unittest.TestCase):
             assigned_sheet = workbook["원자료_토픽배정"]
             assigned_headers = [cell.value for cell in assigned_sheet[1]]
             self.assertNotIn("original_text", assigned_headers)
-            self.assertIn("redacted_text", assigned_headers)
-            self.assertIn("privacy_review_flags", assigned_headers)
+            self.assertIn(COLUMN_LABELS["redacted_text"], assigned_headers)
+            self.assertIn(COLUMN_LABELS["privacy_review_flags"], assigned_headers)
             assigned_values = " ".join(str(cell.value or "") for row in assigned_sheet.iter_rows() for cell in row)
             self.assertNotIn("privacy@example.com", assigned_values)
             self.assertIn("[EMAIL]", assigned_values)
-            self.assertIn("explicit_name_context", assigned_values)
+            self.assertIn("이름 표시", assigned_values)
             model_settings = " ".join(
                 str(cell.value or "")
                 for row in workbook["모델설정"].iter_rows()

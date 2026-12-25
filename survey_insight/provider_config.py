@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import urllib.error
 from dataclasses import dataclass
 
 
@@ -82,6 +83,25 @@ def provider_config(provider: str) -> ProviderConfig:
         return PROVIDER_CONFIGS[normalized]
     except KeyError as exc:
         raise ValueError(f"Unsupported provider: {provider}") from exc
+
+
+def explain_failure(exc: Exception) -> str:
+    """외부 AI 호출이 실패한 까닭과 할 일. 응답 본문과 키는 넣지 않는다."""
+    if isinstance(exc, urllib.error.HTTPError):
+        if exc.code in {401, 403}:
+            advice = "API 키가 맞지 않거나 쓸 권한이 없습니다. 키를 다시 확인하세요"
+        elif exc.code == 404:
+            advice = "모델 이름이나 주소를 찾지 못했습니다. 모델명과 주소를 확인하세요"
+        elif exc.code == 429:
+            advice = "사용 한도를 넘었거나 잔액이 없습니다. 잠시 뒤 다시 하거나 AI 회사 계정을 확인하세요"
+        elif exc.code >= 500:
+            advice = "AI 회사 서버에 문제가 있습니다. 잠시 뒤 다시 하세요"
+        else:
+            advice = "AI 회사가 요청을 받지 않았습니다. 모델명과 설정을 확인하세요"
+        return f"{advice}(HTTP {exc.code})"
+    if isinstance(exc, (urllib.error.URLError, TimeoutError)):
+        return "AI 회사 서버에 연결하지 못했습니다. 인터넷 연결이나 기관 방화벽을 확인하세요"
+    return f"AI 회사의 답을 읽지 못했습니다. 다른 모델로 다시 해 보세요({exc.__class__.__name__})"
 
 
 def ui_chat_presets() -> dict[str, list[list[str]]]:

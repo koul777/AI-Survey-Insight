@@ -8,22 +8,25 @@ from dataclasses import replace
 from typing import Any
 
 import numpy as np
+from scipy.sparse import csr_matrix
+from scipy.special import psi
 
 # Restricted Windows sessions may block joblib's legacy WMIC probe and print a
 # misleading traceback even though analysis continues normally.
 os.environ.setdefault("LOKY_MAX_CPU_COUNT", str(max(1, min(os.cpu_count() or 1, 61))))
 
 from sklearn.cluster import AgglomerativeClustering, DBSCAN, KMeans, MiniBatchKMeans
-from sklearn.decomposition import LatentDirichletAllocation, MiniBatchNMF, NMF
+from sklearn.decomposition import MiniBatchNMF, NMF
 from sklearn.exceptions import ConvergenceWarning
 from sklearn.feature_extraction.text import CountVectorizer, TfidfVectorizer
 from sklearn.metrics import adjusted_rand_score, silhouette_score
 from sklearn.metrics.pairwise import cosine_similarity
 from sklearn.preprocessing import Normalizer
 from sklearn.decomposition import TruncatedSVD
+from threadpoolctl import threadpool_limits
 
 from .embeddings import embed_texts_with_provider
-from .local_embeddings import embed_texts_locally
+from .local_embeddings import embed_texts_locally, grouping_space
 from .explanations import apply_plain_language_explanations
 from .labeling import label_topic
 from .models import (
@@ -35,7 +38,7 @@ from .models import (
     new_id,
 )
 from .preprocessing import tokenize_keywords, tokenizer_source, valid_documents
-from .sentiment import aggregate_document_sentiment
+from .sentiment import topic_sentiment_fields
 
 
 SCORE_WEIGHTS = {
@@ -47,6 +50,12 @@ SCORE_WEIGHTS = {
     "balance": 0.10,
 }
 WEIGHT_SENSITIVITY_SCENARIOS = 512
+# 점수 차이가 이 비율 안이면 같은 수준으로 본다. 어느 수를 권할지는 _near_best_position이 정한다.
+NEAR_BEST_SHARE = {"tfidf": 0.01, "semantic": 0.08}
+METRIC_PROFILE = "heuristic_v7_smoothed_cooccurrence"
+# 군집 분리도가 이보다 낮으면 검토 필요로 알린다. 로컬 의미 좌표(10축)에서는 구조가 없는 자료도 0.17~0.23이 나온다.
+MINIMUM_SEPARATION = {"local_semantic_axes": 0.25}
+DEFAULT_MINIMUM_SEPARATION = 0.05
 WEIGHT_MULTIPLIER_RANGE = (0.50, 1.50)
 ASSIGNMENT_BOOTSTRAP_REPEATS = 500
 LARGE_DATASET_THRESHOLD = 5000
@@ -54,7 +63,15 @@ LARGE_DATASET_CANDIDATE_COUNT = 8
 SILHOUETTE_SAMPLE_SIZE = 2000
 
 
-def recommend_topics(
+def recommend_topics(documents: list[TextDocument], *args: Any, **kwargs: Any) -> Recommendation:
+    """설문 크기의 작은 행렬에서는 스레드를 나누는 비용이 계산보다 커서 한 스레드로 돌린다."""
+    if len(documents) > LARGE_DATASET_THRESHOLD:
+        return _recommend_topics(documents, *args, **kwargs)
+    with threadpool_limits(limits=1):
+        return _recommend_topics(documents, *args, **kwargs)
+
+
+def _recommend_topics(
     documents: list[TextDocument],
     seed: int = 42,
     embedding_provider: str | None = None,
@@ -131,6 +148,13 @@ def recommend_topics(
         external_warnings = embedding_result.warnings if embedding_result else []
         embedding_result = embed_texts_locally(texts)
         warnings.extend(external_warnings)
+    grouping_matrix, space_name = None, "tfidf"
+    if embedding_result is not None and embedding_result.vectors.size:
+        grouping_matrix, space_name = embedding_result.vectors, "semantic_embedding"
+        if embedding_result.source == "local_sentence_transformer":
+            grouping_matrix = grouping_space(embedding_result.vectors, [" ".join(doc.topic_tokens) for doc in valid], seed)
+            if grouping_matrix is not embedding_result.vectors:
+                space_name = "local_semantic_axes"
     candidates = _build_candidates(
         valid,
         vectorizer,
@@ -140,14 +164,16 @@ def recommend_topics(
         topic_range,
         min_topic_size,
         seed,
+        # 뜻으로 재면 LDA 묶음은 분리도 관문을 거의 넘지 못한다. 비교에는 넣되 토픽 수를 줄여 시간을 아낀다.
+        coarse_lda=grouping_matrix is not None,
     )
-    if embedding_result is not None and embedding_result.vectors.size:
+    if grouping_matrix is not None:
         candidates.extend(
             _build_embedding_candidates(
                 valid,
                 vectorizer,
                 matrix,
-                embedding_result.vectors,
+                grouping_matrix,
                 topic_range,
                 min_topic_size,
                 seed,
@@ -189,10 +215,8 @@ def recommend_topics(
         candidates = [_single_topic_candidate(valid, vectorizer, matrix, min_topic_size)]
     # Compare separation in one shared space. Scores from unrelated TF-IDF,
     # LSA and transformer spaces must not compete as though they were equal.
-    evaluation_matrix = (embedding_result.vectors
-                         if embedding_result is not None and embedding_result.vectors.size else matrix)
-    _evaluate_candidates_in_common_space(candidates, valid, evaluation_matrix,
-                                         "semantic_embedding" if evaluation_matrix is not matrix else "tfidf")
+    evaluation_matrix = matrix if grouping_matrix is None else grouping_matrix
+    _evaluate_candidates_in_common_space(candidates, valid, evaluation_matrix, space_name)
     _attach_weight_sensitivity(candidates, seed)
     candidates.sort(
         key=lambda candidate: (
@@ -215,7 +239,7 @@ def recommend_topics(
         valid,
         matrix,
         count_matrix,
-        embedding_result.vectors if embedding_result is not None and embedding_result.vectors.size else None,
+        grouping_matrix,
         seed,
     )
     bootstrap_warning = _attach_assignment_bootstrap(recommended, valid, seed)
@@ -317,13 +341,16 @@ def _topic_counts_for_analysis(n: int, topic_range: tuple[int, int]) -> list[int
     if upper < lower:
         return []
     counts = list(range(lower, upper + 1))
-    if n <= LARGE_DATASET_THRESHOLD or len(counts) <= LARGE_DATASET_CANDIDATE_COUNT:
+    return counts if n <= LARGE_DATASET_THRESHOLD else _coarse_topic_counts(counts)
+
+
+def _coarse_topic_counts(counts: list[int]) -> list[int]:
+    if len(counts) <= LARGE_DATASET_CANDIDATE_COUNT:
         return counts
     # Preserve simple 1/2/3-topic explanations even in very large surveys.
     # A coarse grid alone could miss three clear subjects and force a split.
     simple = [count for count in counts if count <= 3]
-    remaining_lower = max(lower, 4)
-    positions = np.geomspace(remaining_lower, upper,
+    positions = np.geomspace(max(counts[0], 4), counts[-1],
                              num=LARGE_DATASET_CANDIDATE_COUNT - len(simple))
     return sorted(set(simple) | {int(round(position)) for position in positions})
 
@@ -337,11 +364,14 @@ def _build_candidates(
     topic_range: tuple[int, int],
     min_topic_size: int,
     seed: int,
+    coarse_lda: bool = False,
 ) -> list[CandidateSolution]:
     candidates: list[CandidateSolution] = []
     n = len(documents)
     lower, upper = topic_range
     large_dataset = n > LARGE_DATASET_THRESHOLD
+    topic_counts = _topic_counts_for_analysis(n, topic_range)
+    lda_topic_counts = _coarse_topic_counts(topic_counts) if coarse_lda else topic_counts
     for labels in _cluster_dbscan_candidates(matrix, min_topic_size):
         natural_k = _topic_count_from_labels(labels)
         if lower <= natural_k <= min(upper, n):
@@ -357,7 +387,7 @@ def _build_candidates(
                     extra_params={"feature_space": "tfidf_lsa", "topic_terms": "class_tfidf"},
                 )
             )
-    for k in _topic_counts_for_analysis(n, topic_range):
+    for k in topic_counts:
         labels = _cluster(matrix, k, seed)
         if labels is not None:
             candidates.append(
@@ -443,7 +473,7 @@ def _build_candidates(
                     },
                 )
             )
-        lda_solution = _fit_lda(count_matrix, k, seed)
+        lda_solution = _fit_lda(count_matrix, k, seed) if k in lda_topic_counts else None
         if lda_solution is not None:
             lda_labels, lda_weights, lda_components = lda_solution
             candidates.append(
@@ -666,8 +696,9 @@ def _lsa_embedding_matrix(matrix: Any, seed: int) -> np.ndarray:
 def _result_quality_review_reasons(candidate: CandidateSolution) -> list[str]:
     reasons: list[str] = []
     semantic_quality = candidate.metrics.get("semantic_quality")
-    if semantic_quality is not None and semantic_quality < 0.05:
-        reasons.append(f"군집 분리도 {semantic_quality:.2f}가 0.05 미만")
+    minimum = MINIMUM_SEPARATION.get(str(candidate.params.get("evaluation_space")), DEFAULT_MINIMUM_SEPARATION)
+    if semantic_quality is not None and semantic_quality < minimum:
+        reasons.append(f"군집 분리도 {semantic_quality:.2f}가 {minimum:.2f} 미만")
     resampling = candidate.metrics.get("resampling_stability")
     if resampling is not None and resampling < 0.60:
         reasons.append(f"부분표본 일치도 {resampling:.2f}가 0.60 미만")
@@ -705,16 +736,29 @@ def _cluster(matrix: Any, k: int, seed: int, *, use_minibatch: bool | None = Non
 def _evaluate_candidates_in_common_space(candidates: list[CandidateSolution], documents: list[TextDocument],
                                          matrix: Any, space: str) -> None:
     for candidate in candidates:
-        labels = _labels_from_assignments(candidate, documents)
-        separation = _silhouette(matrix, labels)
+        separation = _silhouette(matrix, _labels_from_assignments(candidate, documents))
         candidate.metrics["semantic_quality"] = separation
         small_ratio = sum(t.count < candidate.params.get("min_topic_size", 1) for t in candidate.topics) / max(1, len(candidate.topics))
+        # 하위 호환 이름이다. 휴리스틱을 묶은 값이며, 표본이나 초기값을 바꿔 되풀이한 안정성이 아니다.
         candidate.metrics["stability"] = round(max(0.0, min(1.0,
             separation * 0.4 + candidate.metrics["coherence"] * 0.3
             + candidate.metrics["balance"] * 0.2 + 0.1 - small_ratio * 0.2)), 3)
         candidate.score = round(_composite_score(candidate.metrics, candidate.metrics["penalty"], SCORE_WEIGHTS), 3)
         candidate.params["evaluation_space"] = space
-        candidate.params["metric_profile"] = "heuristic_v6_scale_invariant_diagnostics"
+        candidate.params["metric_profile"] = METRIC_PROFILE
+    if space == "tfidf":
+        return
+    # 낱말만 겹치고 뜻으로는 나뉘지 않는 묶음이 다른 지표의 합으로 권장안이 되지 않게 한다.
+    best: dict[int, float] = defaultdict(float)
+    passed = [candidate for candidate in candidates if candidate.params.get("quality_gate_passed") is True]
+    for candidate in passed:
+        best[candidate.topic_count] = max(best[candidate.topic_count], candidate.metrics["semantic_quality"])
+    for candidate in passed:
+        if candidate.metrics["semantic_quality"] < best[candidate.topic_count] / 2:
+            reason = "문장의 뜻으로 잰 분리도가 토픽 수가 같은 다른 후보의 절반에 못 미칩니다."
+            candidate.params["quality_gate_passed"] = False
+            candidate.params["quality_gate_reasons"] = [*candidate.params.get("quality_gate_reasons", []), reason]
+            candidate.warnings.append(f"구조 관문 보류: {reason}")
 
 
 def _cluster_embeddings_kmeans(matrix: np.ndarray, k: int, seed: int,
@@ -885,6 +929,74 @@ def _cluster_nmf(matrix: Any, k: int, seed: int) -> np.ndarray | None:
     return solution[0] if solution is not None else None
 
 
+def _batch_lda(
+    matrix: Any, k: int, seed: int, max_iter: int = 30, max_doc_iter: int = 100, tol: float = 1e-3
+) -> tuple[np.ndarray, np.ndarray]:
+    """scikit-learn의 batch LatentDirichletAllocation과 같은 식을 응답 전체에 한꺼번에 적용한다.
+
+    응답을 하나씩 도는 부분이 분석 시간의 40%를 차지해 행렬 연산으로 바꿨다. 초기값, 사전분포(1/k),
+    응답별 수렴 기준이 같아 결과도 같다(tests/test_hr_workflow.py에서 비교).
+    """
+    counts = matrix.tocsr().astype(float)
+    n_docs, n_features = counts.shape
+    if counts.nnz and counts.data.min() < 0:
+        raise ValueError("LDA needs non-negative counts")
+    prior = 1.0 / k
+    epsilon = np.finfo(float).eps
+
+    def expectation(parameters: np.ndarray) -> np.ndarray:
+        return np.exp(psi(parameters) - psi(parameters.sum(axis=1, keepdims=True)))
+
+    def divide_by_expected(subset: Any, owner: np.ndarray, exp_documents: np.ndarray, words: np.ndarray) -> np.ndarray:
+        """단어 수를 현재 기대값으로 나눈 값. subset의 자리 순서 그대로다."""
+        expected = np.empty(subset.nnz)
+        for start in range(0, subset.nnz, 100_000):  # 긴 응답이 많아도 임시 배열이 커지지 않게 나눠 계산
+            part = slice(start, start + 100_000)
+            expected[part] = np.einsum("ij,ij->i", exp_documents[owner[part]], words[subset.indices[part]])
+        expected += epsilon
+        return subset.data / expected
+
+    def owners(subset: Any) -> np.ndarray:
+        return np.repeat(np.arange(subset.shape[0]), np.diff(subset.indptr))
+
+    all_owners = owners(counts)
+    all_ratio = counts.copy()
+
+    def expect_documents(words: np.ndarray, documents: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        exp_documents = expectation(documents)
+        active = np.arange(n_docs)
+        subset, owner = counts, all_owners
+        ratio = subset.copy()  # 값 자리만 바꿔 가며 쓴다. 되풀이마다 희소행렬을 새로 만들면 그 비용이 계산만큼 든다.
+        for _ in range(max_doc_iter):
+            current = exp_documents[active]
+            ratio.data = divide_by_expected(subset, owner, current, words)
+            updated = current * (ratio @ words) + prior
+            running = np.abs(updated - documents[active]).mean(axis=1) >= tol
+            documents[active] = updated
+            exp_documents[active] = expectation(updated)
+            if not running.all():
+                active = active[running]
+                if not active.size:
+                    break
+                subset = subset[np.flatnonzero(running)]
+                owner = owners(subset)
+                ratio = subset.copy()
+        return documents, exp_documents
+
+    random_state = np.random.RandomState(seed)
+    components = random_state.gamma(100.0, 0.01, (k, n_features))
+    # 단어 x 토픽 배열로 두어야 희소행렬 곱이 빠르다.
+    words = np.ascontiguousarray(expectation(components).T)
+    for _ in range(max_iter):
+        _, exp_documents = expect_documents(words, random_state.gamma(100.0, 0.01, (n_docs, k)))
+        all_ratio.data = divide_by_expected(counts, all_owners, exp_documents, words)
+        statistics = all_ratio.T @ exp_documents
+        components = prior + (statistics * words).T
+        words = np.ascontiguousarray(expectation(components).T)
+    documents, _ = expect_documents(words, np.ones((n_docs, k)))
+    return documents / documents.sum(axis=1, keepdims=True), components
+
+
 def _fit_lda(matrix: Any, k: int, seed: int) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
     n_docs, n_features = matrix.shape
     if k <= 1:
@@ -893,20 +1005,14 @@ def _fit_lda(matrix: Any, k: int, seed: int) -> tuple[np.ndarray, np.ndarray, np
         return np.zeros(n_docs, dtype=int), weights, components
     if n_docs < k or n_features < k:
         return None
-    model = LatentDirichletAllocation(
-        n_components=k,
-        random_state=seed,
-        learning_method="batch",
-        max_iter=30,
-    )
     try:
-        weights = model.fit_transform(matrix)
+        weights, components = _batch_lda(matrix, k, seed)
     except ValueError:
         return None
     labels = np.asarray(weights.argmax(axis=1), dtype=int)
     if len(set(labels)) != k:
         return None
-    return labels, np.asarray(weights), np.asarray(model.components_)
+    return labels, weights, components
 
 
 def _cluster_lda(matrix: Any, k: int, seed: int) -> np.ndarray | None:
@@ -942,16 +1048,8 @@ def _candidate_from_labels(
         if assignment.score_method == "normalized_topic_weight":
             assignment.score_method = "lda_posterior" if source == "lda" else "normalized_nmf_weight"
     actual_topic_count = _topic_count_from_labels(labels)
-    metrics = _metrics(
-        vectorizer,
-        metric_matrix if metric_matrix is not None else matrix,
-        labels,
-        topics,
-        min_topic_size,
-        coherence_matrix=matrix,
-    )
+    metrics = _metrics(vectorizer, matrix, labels, topics)
     penalty = _penalty(labels, topics, min_topic_size)
-    score = _composite_score(metrics, penalty, SCORE_WEIGHTS)
     warnings = []
     if any(topic.count < min_topic_size for topic in topics):
         warnings.append("최소 토픽 크기보다 작은 토픽이 포함되어 있습니다.")
@@ -976,10 +1074,8 @@ def _candidate_from_labels(
             "engine": source,
             "min_topic_size": min_topic_size,
             "tokenizer": tokenizer_source(),
-            "metric_profile": "heuristic_v6_scale_invariant_diagnostics",
-            "coherence_method": "umass_style_exponentiated",
-            "coherence_diagnostic_method": "jeffreys_smoothed_conditional_cooccurrence",
-            "coherence_diagnostic_in_score": False,
+            "metric_profile": METRIC_PROFILE,
+            "coherence_method": "jeffreys_smoothed_conditional_cooccurrence",
             "assignment_score_note": "모델 소속도이며 분류 정확도나 보정된 신뢰확률이 아닙니다.",
             **({"nmf_weight_normalization": "reconstructed_term_mass_l1"}
                if source.startswith("nmf") else {}),
@@ -990,7 +1086,7 @@ def _candidate_from_labels(
             **(extra_params or {}),
         },
         metrics={**metrics, "penalty": round(penalty, 3)},
-        score=round(max(0.0, min(1.0, score)), 3),
+        score=0.0,  # 분리도와 함께 _evaluate_candidates_in_common_space에서 정한다.
         warnings=warnings,
         topics=topics,
         assignments=assignments,
@@ -1020,7 +1116,6 @@ def _topics_from_labels(
         keywords = _select_distinct_keywords(feature_names, class_term_scores.get(label, mean_vector))
         reps = _representative_responses([documents[i] for i in indices], sub_matrix, mean_vector)
         topic_label = label_topic(keywords, reps)
-        sentiment = aggregate_document_sentiment([documents[i] for i in indices])
         topics.append(
             Topic(
                 topic_id=topic_id,
@@ -1030,14 +1125,7 @@ def _topics_from_labels(
                 share=round(len(indices) / max(1, len(documents)), 4),
                 keywords=keywords,
                 representative_responses=reps,
-                sentiment_label=sentiment.dominant_label,
-                sentiment_score=sentiment.average_polarity_score,
-                urgency_score=sentiment.average_urgency_score,
-                sentiment_evidence=list(sentiment.evidence_terms),
-                sentiment_method=sentiment.source,
-                sentiment_distribution=sentiment.label_counts,
-                sentiment_evidence_coverage=sentiment.evidence_coverage,
-                sentiment_review_count=sentiment.review_count,
+                **topic_sentiment_fields([documents[i] for i in indices]),
             )
         )
     assignments = [
@@ -1070,17 +1158,10 @@ def _restore_document_frequencies(candidate: CandidateSolution, fitted: list[Tex
         topic_documents[assignment.topic_id].append(doc)
     for topic in candidate.topics:
         members = topic_documents[topic.topic_id]
-        aggregate = aggregate_document_sentiment(members)
         topic.count = len(members)
         topic.share = round(len(members) / max(1, len(documents)), 4)
-        topic.sentiment_method = aggregate.source
-        topic.sentiment_label = aggregate.dominant_label
-        topic.sentiment_score = aggregate.average_polarity_score
-        topic.urgency_score = aggregate.average_urgency_score
-        topic.sentiment_evidence = list(aggregate.evidence_terms)
-        topic.sentiment_distribution = aggregate.label_counts
-        topic.sentiment_evidence_coverage = aggregate.evidence_coverage
-        topic.sentiment_review_count = aggregate.review_count
+        for name, value in topic_sentiment_fields(members).items():
+            setattr(topic, name, value)
     candidate.params["model_fit_document_count"] = len(fitted)
     candidate.params["reported_document_count"] = len(documents)
     candidate.params["metric_unit"] = "unique_response_text"
@@ -1133,7 +1214,6 @@ def _topics_from_components(
             if len(reps) == 3:
                 break
         topic_label = label_topic(keywords, reps)
-        sentiment = aggregate_document_sentiment([documents[index] for index in indices])
         topics.append(
             Topic(
                 topic_id=topic_ids[label],
@@ -1143,24 +1223,20 @@ def _topics_from_components(
                 share=round(len(indices) / max(1, len(documents)), 4),
                 keywords=keywords,
                 representative_responses=reps,
-                sentiment_label=sentiment.dominant_label,
-                sentiment_score=sentiment.average_polarity_score,
-                urgency_score=sentiment.average_urgency_score,
-                sentiment_evidence=list(sentiment.evidence_terms),
-                sentiment_method=sentiment.source,
-                sentiment_distribution=sentiment.label_counts,
-                sentiment_evidence_coverage=sentiment.evidence_coverage,
-                sentiment_review_count=sentiment.review_count,
+                **topic_sentiment_fields([documents[index] for index in indices]),
             )
         )
     assignments: list[TopicAssignment] = []
     for index, document in enumerate(documents):
         label = int(labels[index])
-        if label == -1:
-            probability = 0.0
-        else:
+        probability = 0.0
+        shares: list[float] = []
+        if label != -1:
             row = np.asarray(document_topic_weights[index], dtype=float)
-            probability = float(row[label] / row.sum()) if row.sum() > 0 else 0.0
+            total = row.sum()
+            if total > 0:
+                shares = (row / total).tolist()
+                probability = shares[label]
         assignments.append(
             TopicAssignment(
                 document_id=document.id,
@@ -1168,13 +1244,29 @@ def _topics_from_components(
                 probability=round(max(0.0, min(1.0, probability)), 4),
                 is_outlier=label == -1,
                 assignment_source="model",
-                membership_scores={topic_ids[label_id]: round(float(row[label_id] / row.sum()), 6)
-                                   for label_id in active_labels if row.sum() > 0} if label != -1 else {},
+                membership_scores={topic_ids[label_id]: round(shares[label_id], 6)
+                                   for label_id in active_labels} if shares else {},
                 score_method="normalized_topic_weight",
                 needs_review=label == -1 or probability < 0.55,
             )
         )
     return topics, assignments
+
+
+def _document_term_counts(documents: list[TextDocument], vectorizer: Any) -> Any:
+    """응답별 단어 수. 후보마다 형태소 분석을 되풀이하지 않도록 같은 응답 목록에는 한 번만 센다."""
+    cached = getattr(vectorizer, "_survey_term_counts", None)
+    if cached is not None and cached[0] is documents and cached[1].shape[0] == len(documents):
+        return cached[1]
+    counter = CountVectorizer(
+        tokenizer=vectorizer.tokenizer, token_pattern=vectorizer.token_pattern,
+        ngram_range=vectorizer.ngram_range, vocabulary=vectorizer.vocabulary_,
+        lowercase=vectorizer.lowercase, preprocessor=vectorizer.preprocessor,
+        stop_words=vectorizer.stop_words, analyzer=vectorizer.analyzer,
+    )
+    counts = counter.transform([document.redacted_text for document in documents]).tocsr()
+    vectorizer._survey_term_counts = (documents, counts)
+    return counts
 
 
 def _class_tfidf_scores(
@@ -1202,16 +1294,10 @@ def _class_tfidf_scores(
             indices = np.flatnonzero(labels == label)
             counts[row] = np.asarray(matrix[indices].sum(axis=0), dtype=float).ravel()
     else:
-        analyzer = vectorizer.build_analyzer()
-        for document, raw_label in zip(documents, labels):
-            label = int(raw_label)
-            if label == -1:
-                continue
-            row = row_by_label[label]
-            for term in analyzer(document.redacted_text):
-                column = vocabulary.get(term)
-                if column is not None:
-                    counts[row, column] += 1.0
+        term_counts = _document_term_counts(documents, vectorizer)
+        for label, row in row_by_label.items():
+            indices = np.flatnonzero(np.asarray(labels) == label)
+            counts[row] = np.asarray(term_counts[indices].sum(axis=0), dtype=float).ravel()
     class_lengths = counts.sum(axis=1)
     total_terms = float(class_lengths.sum())
     if total_terms <= 0:
@@ -1310,36 +1396,22 @@ def _metrics(
     matrix: Any,
     labels: np.ndarray,
     topics: list[Topic],
-    min_topic_size: int,
-    coherence_matrix: Any | None = None,
 ) -> dict[str, float]:
-    counts = [topic.count for topic in topics]
-    semantic_quality = _silhouette(matrix, labels)
+    """낱말로 재는 지표. 분리도(semantic_quality)와 stability는 후보를 모은 뒤 같은 공간에서 채운다."""
     coverage = sum(int(label) != -1 for label in labels) / max(1, len(labels))
     diversity = _topic_diversity(topics)
-    coherence = _coherence(vectorizer, coherence_matrix if coherence_matrix is not None else matrix, topics)
-    coherence_smoothed = _coherence(vectorizer, coherence_matrix if coherence_matrix is not None else matrix,
-                                    topics, smoothing="jeffreys")
+    coherence = _coherence(vectorizer, matrix, topics)
     representation_completeness = sum(
         min(1.0, (min(len(topic.keywords), 5) / 5.0) * 0.6 + (min(len(topic.representative_responses), 3) / 3.0) * 0.4)
         for topic in topics
     ) / max(1, len(topics))
-    keyword_support = _keyword_document_support(vectorizer, coherence_matrix if coherence_matrix is not None else matrix,
-                                               labels, topics)
+    keyword_support = _keyword_document_support(vectorizer, matrix, labels, topics)
     labelability = 0.5 * representation_completeness + 0.5 * keyword_support
-    balance = _balance(counts)
-    small_topic_ratio = sum(count < min_topic_size for count in counts) / max(1, len(counts))
-    # Backward-compatible field name. This is a composite heuristic, not
-    # repeated-sample or repeated-initialization statistical stability.
-    stability = max(
-        0.0,
-        min(1.0, (semantic_quality * 0.40) + (coherence * 0.30) + (balance * 0.20) + 0.10 - small_topic_ratio * 0.2),
-    )
+    balance = _balance([topic.count for topic in topics])
     return {
-        "stability": round(stability, 3),
+        "stability": 0.0,
         "coherence": round(coherence, 3),
-        "coherence_smoothed": round(coherence_smoothed, 3),
-        "semantic_quality": round(semantic_quality, 3),
+        "semantic_quality": 0.0,
         "coverage": round(coverage, 3),
         "diversity": round(diversity, 3),
         "labelability": round(labelability, 3),
@@ -1397,41 +1469,33 @@ def _coherence(
     vectorizer: TfidfVectorizer | CountVectorizer,
     matrix: Any,
     topics: list[Topic],
-    *,
-    smoothing: str = "umass",
 ) -> float:
     """Return a bounded document conditional co-occurrence heuristic.
 
-    Default scoring preserves the exponentiated UMass-style definition from
-    v0.2.0. Its +1 smoothing can give 1.0 to disjoint singleton words. A second,
-    diagnostic-only value uses the Jeffreys Beta(1/2, 1/2) posterior mean
-    ``(co_count + 0.5) / (reference_count + 1)`` before log aggregation. It is
-    deliberately not mixed into the selection score: these scales differ.
-    Neither value is a probability that a topic is interpretable.
+    Uses the Jeffreys Beta(1/2, 1/2) posterior mean
+    ``(co_count + 0.5) / (reference_count + 1)`` before log aggregation. The
+    UMass-style +1 smoothing used until v0.2.1 gave 1.0 to two words that appear
+    once each and never together, which favoured splitting answers into many
+    small topics. The value is not a probability that a topic is interpretable.
     """
 
-    if smoothing not in {"umass", "jeffreys"}:
-        raise ValueError(f"Unsupported coherence smoothing: {smoothing}")
     if not topics or matrix.shape[0] == 0:
         return 0.0
     vocabulary = getattr(vectorizer, "vocabulary_", {})
-    binary = (matrix > 0).astype(np.uint8)
     scores: list[float] = []
     for topic in topics:
         indices = [vocabulary[word] for word in topic.keywords[:5] if word in vocabulary]
         pair_scores: list[float] = []
+        if len(indices) < 2:
+            continue
+        present = matrix[:, indices]
+        present = (present.toarray() if hasattr(present, "toarray") else np.asarray(present)) > 0
+        co_counts = present.T.astype(float) @ present.astype(float)
         for later in range(1, len(indices)):
             for earlier in range(later):
-                left = binary[:, indices[later]]
-                right = binary[:, indices[earlier]]
-                co_documents = float(left.multiply(right).sum())
-                reference_documents = float(right.sum())
-                if smoothing == "jeffreys":
-                    conditional = (co_documents + 0.5) / (reference_documents + 1.0)
-                else:
-                    conditional = min(1.0, (co_documents + 1.0) / max(1.0, reference_documents))
-                raw = math.log(conditional)
-                pair_scores.append(raw)
+                co_documents = float(co_counts[later, earlier])
+                reference_documents = float(co_counts[earlier, earlier])
+                pair_scores.append(math.log((co_documents + 0.5) / (reference_documents + 1.0)))
         if pair_scores:
             scores.append(math.exp(sum(pair_scores) / len(pair_scores)))
     return sum(scores) / len(scores) if scores else 0.0
@@ -1569,26 +1633,17 @@ def _attach_weight_sensitivity(
     )
     scenario_scores = np.clip(values @ sampled_weights.T - penalties[:, None], 0.0, 1.0)
     wins = np.zeros(len(pool), dtype=int)
+    topic_counts = np.asarray([candidate.topic_count for candidate in pool])
+    space = _rule_space(pool)
     for scenario_index in range(scenarios):
         scores = scenario_scores[:, scenario_index]
-        best_score = float(scores.max())
-        threshold = max(0.005, best_score * 0.01)
-        near_best = [
-            index
-            for index, score in enumerate(scores)
-            if best_score - float(score) <= threshold
-        ]
-        winner = min(
-            near_best,
-            key=lambda index: (pool[index].topic_count, -float(scores[index]), index),
-        )
-        wins[winner] += 1
+        wins[_near_best_position(scores, topic_counts, space)] += 1
 
     pool_indices = {id(candidate): index for index, candidate in enumerate(pool)}
     for candidate in candidates:
         candidate.params["base_score_weights"] = dict(SCORE_WEIGHTS)
         candidate.params["weight_sensitivity_profile"] = "bounded_monte_carlo_v2"
-        candidate.params["near_tie_threshold"] = "max(0.005, score * 0.01)"
+        candidate.params["near_tie_threshold"] = f"{NEAR_BEST_SHARE[space]:.0%} {'median' if space == 'semantic' else 'fewest'}"
         candidate.params["weight_sensitivity_scenarios"] = scenarios
         candidate.params["weight_multiplier_range"] = [float(low), float(high)]
         pool_index = pool_indices.get(id(candidate))
@@ -1610,11 +1665,29 @@ def _attach_weight_sensitivity(
         )
 
 
+def _rule_space(candidates: list[CandidateSolution]) -> str:
+    spaces = {candidate.params.get("evaluation_space", "tfidf") for candidate in candidates}
+    return "tfidf" if spaces == {"tfidf"} else "semantic"
+
+
+def _near_best_position(scores: np.ndarray, topic_counts: np.ndarray, space: str) -> int:
+    """점수가 비슷한 후보들에서 토픽 수를 정하고, 그 수에서 점수가 가장 높은 후보의 자리를 준다.
+
+    낱말로만 묶을 때는 가장 적은 수를 고른다. 의미 모델을 쓰면 토픽을 잘게 나눌수록 점수가 조금씩 올라 최고점은 너무 많고,
+    가장 적은 수는 두세 개로 뭉치기 쉬워 중간 값(짝수면 적은 쪽)을 고른다.
+    """
+    best = float(scores.max())
+    near = scores >= best - max(0.005, best * NEAR_BEST_SHARE[space])
+    counts = np.unique(topic_counts[near])
+    count = counts[(len(counts) - 1) // 2 if space == "semantic" else 0]
+    return int(np.argmax(np.where(near & (topic_counts == count), scores, -np.inf)))
+
+
 def _select_recommended(candidates: list[CandidateSolution]) -> CandidateSolution:
     passed = [candidate for candidate in candidates if candidate.params.get("quality_gate_passed") is True]
     pool = passed or candidates
     best_score = max(candidate.score for candidate in pool)
-    threshold = max(0.01, best_score * 0.01)
+    threshold = max(0.01, best_score * NEAR_BEST_SHARE[_rule_space(pool)])
     near_best = [candidate for candidate in pool if best_score - candidate.score <= threshold + 1e-12]
     near_best.sort(
         key=lambda candidate: (
@@ -1655,9 +1728,28 @@ def _prefer_bertopic_candidate(
     )
 
 
+def release_unused_assignments(recommendation: Recommendation) -> None:
+    """대안으로 고를 수 없는 후보의 응답 배정을 비운다. 점수와 토픽은 후보 비교표에 그대로 남는다.
+
+    후보가 100개를 넘으면 배정이 저장 크기의 97%를 차지해, 응답 1,000건 분석 하나가 50MB가 넘는다.
+    담당자가 고를 수 있는 것은 토픽 수마다 가장 나은 하나씩이다(_select_alternative).
+    """
+    keep = {id(item) for item in (recommendation.recommended, recommendation.wider, recommendation.detailed) if item}
+    best: dict[tuple[int, bool], CandidateSolution] = {}
+    for candidate in recommendation.candidates:
+        key = (candidate.topic_count, candidate.params.get("quality_gate_passed") is True)
+        if key not in best or candidate.score > best[key].score:
+            best[key] = candidate
+    keep.update(id(candidate) for (count, passed), candidate in best.items() if passed or (count, True) not in best)
+    for candidate in recommendation.candidates:
+        if id(candidate) not in keep:
+            candidate.assignments = []
+
+
 def _select_alternative(
     candidates: list[CandidateSolution], recommended_k: int, direction: int
 ) -> CandidateSolution | None:
+    candidates = [candidate for candidate in candidates if candidate.assignments] or candidates
     if direction < 0:
         pool = [candidate for candidate in candidates if candidate.topic_count < recommended_k]
         pool.sort(key=lambda candidate: (-candidate.topic_count, -candidate.score))

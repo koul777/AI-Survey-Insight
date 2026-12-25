@@ -28,7 +28,7 @@ class LabelingTests(unittest.TestCase):
 
         self.assertEqual(first, second)
         self.assertEqual(first.label, "pay/benefits")
-        self.assertIn("Evidence keywords: pay, benefits.", first.summary)
+        self.assertIn("주요 단어: pay, benefits.", first.summary)
         self.assertIn("Pay increases and benefits", first.summary)
 
     def test_optional_llm_labeler_uses_safe_fallback(self) -> None:

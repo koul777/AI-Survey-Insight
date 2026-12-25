@@ -9,14 +9,17 @@ import numpy as np
 from sklearn.feature_extraction.text import CountVectorizer
 from sklearn.metrics import adjusted_rand_score
 
-from survey_insight.models import TableData, Topic
+from survey_insight.embeddings import EmbeddingResult
+from survey_insight.models import CandidateSolution, TableData, Topic
 from survey_insight.pipeline import analyze_table
 from survey_insight.topics import (
     _coherence,
     _fit_nmf,
     _lda_input_diagnostics,
+    _near_best_position,
     _normalize_nmf_factors,
     _refit_candidate_labels,
+    _result_quality_review_reasons,
 )
 
 
@@ -34,10 +37,8 @@ class TopicNumericalQualityTests(unittest.TestCase):
         topic = Topic("T01", "words", "", 2, 1.0, ["alpha", "beta"], [])
         disjoint = CountVectorizer().fit(["alpha", "beta"])
         together = CountVectorizer().fit(["alpha beta", "alpha beta"])
-        score_disjoint = _coherence(disjoint, disjoint.transform(["alpha", "beta"]), [topic], smoothing="jeffreys")
-        score_together = _coherence(together, together.transform(["alpha beta", "alpha beta"]), [topic], smoothing="jeffreys")
-        # The legacy ranking score stays unchanged; this is a separate diagnostic.
-        self.assertEqual(_coherence(disjoint, disjoint.transform(["alpha", "beta"]), [topic]), 1.0)
+        score_disjoint = _coherence(disjoint, disjoint.transform(["alpha", "beta"]), [topic])
+        score_together = _coherence(together, together.transform(["alpha beta", "alpha beta"]), [topic])
         self.assertLess(score_disjoint, 0.5)
         self.assertGreater(score_together, score_disjoint)
         self.assertLess(score_together, 1.0)
@@ -98,6 +99,52 @@ class TopicNumericalQualityTests(unittest.TestCase):
         self.assertIs(fit.call_args.kwargs["use_minibatch"], True)
 
 
+class SemanticChoiceTests(unittest.TestCase):
+    """로컬 의미 모델을 켰을 때 뜻으로 나뉜 묶음과 알맞은 토픽 수를 고르는지 본다. 벡터는 시험용으로 만든다."""
+
+    def test_topic_count_choice_depends_on_the_space(self) -> None:
+        counts = np.asarray([2, 3, 4, 5, 6, 7])
+        flat = np.asarray([0.560, 0.570, 0.575, 0.580, 0.590, 0.600])
+        self.assertEqual(counts[_near_best_position(flat, counts, "semantic")], 4)
+        self.assertEqual(counts[_near_best_position(flat, counts, "tfidf")], 7)
+        peaked = np.asarray([0.40, 0.45, 0.60, 0.594, 0.50, 0.50])
+        self.assertEqual(counts[_near_best_position(peaked, counts, "semantic")], 4)
+        self.assertEqual(counts[_near_best_position(peaked, counts, "tfidf")], 4)
+
+    def test_groups_follow_meaning_when_words_point_elsewhere(self) -> None:
+        # 낱말은 네 가지가 고르게 섞이고, 뜻(가짜 벡터)은 급여·시설·교육·소통으로 나뉜다.
+        words = ("시간", "장소", "안내", "순서")
+        gold = [topic for topic in range(4) for _ in range(12)]
+        rows = [{"response": f"{words[i % 4]} 문제를 {i}번째로 적습니다"} for i in range(48)]
+        axes = np.eye(4, 32)[gold]
+        vectors = np.ones(32) * 3 + axes + np.random.default_rng(1).normal(scale=0.05, size=(48, 32))
+        vectors /= np.linalg.norm(vectors, axis=1, keepdims=True)
+
+        def fake(texts):
+            self.assertEqual(len(texts), 48)
+            return EmbeddingResult(vectors, "local_sentence_transformer", "test-model", [])
+
+        with patch("survey_insight.topics.embed_texts_locally", fake), patch("survey_insight.local_embeddings.embed_texts_locally", fake):
+            package = analyze_table(TableData(["response"], rows), text_column="response", group_columns=[], local_embeddings=True)
+        chosen = package.recommendation.recommended
+        self.assertEqual(chosen.params["evaluation_space"], "local_semantic_axes")
+        self.assertEqual(chosen.topic_count, 4)
+        self.assertEqual(adjusted_rand_score(gold, [item.topic_id for item in package.assignments]), 1.0)
+        by_words = [c for c in package.recommendation.candidates if "embedding" not in c.params["engine"] and c.topic_count == 4]
+        self.assertFalse(any(candidate.params["quality_gate_passed"] for candidate in by_words))
+        reasons = [reason for candidate in by_words for reason in candidate.params["quality_gate_reasons"]]
+        self.assertTrue(any("문장의 뜻으로" in reason for reason in reasons))
+
+    def test_separation_of_shapeless_answers_is_sent_to_review(self) -> None:
+        def candidate(space: str, separation: float) -> CandidateSolution:
+            return CandidateSolution("c", 4, {"evaluation_space": space}, {"semantic_quality": separation}, 0.5)
+
+        self.assertTrue(_result_quality_review_reasons(candidate("local_semantic_axes", 0.20)))
+        self.assertFalse(_result_quality_review_reasons(candidate("local_semantic_axes", 0.30)))
+        self.assertTrue(_result_quality_review_reasons(candidate("tfidf", 0.04)))
+        self.assertFalse(_result_quality_review_reasons(candidate("tfidf", 0.20)))
+
+
 class TopicEvidenceIntegrationTests(unittest.TestCase):
     def test_topic_review_count_restores_duplicate_response_frequency(self) -> None:
         rows = [{"response": text} for text in [
@@ -122,8 +169,7 @@ class TopicEvidenceIntegrationTests(unittest.TestCase):
         candidate = package.recommendation.recommended
         self.assertEqual(candidate.params["result_quality_status"], "review_required")
         self.assertTrue(candidate.params["result_quality_reasons"])
-        self.assertIn("coherence_smoothed", candidate.metrics)
-        self.assertFalse(candidate.params["coherence_diagnostic_in_score"])
+        self.assertEqual(candidate.params["coherence_method"], "jeffreys_smoothed_conditional_cooccurrence")
         self.assertEqual(len(package.assignments), len(rows))
 
     def test_imbalanced_topics_keep_minority_subject_and_observed_frequencies(self) -> None:

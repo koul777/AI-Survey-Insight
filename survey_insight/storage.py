@@ -4,6 +4,7 @@ import json
 import sqlite3
 from contextlib import contextmanager
 from dataclasses import dataclass, fields, is_dataclass
+from functools import lru_cache
 from pathlib import Path
 from types import UnionType
 from typing import Any, Iterator, Mapping, Union, get_args, get_origin, get_type_hints
@@ -83,7 +84,11 @@ class DatasetDeleteResult:
 def dumps_json(value: Any) -> str:
     """Serialize app dataclasses and plain JSON values for SQLite storage."""
 
-    return json.dumps(to_jsonable(value), ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return _dumps_plain(to_jsonable(value))
+
+
+def _dumps_plain(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
 def loads_json(value: str) -> Any:
@@ -203,7 +208,10 @@ class StorageRepository:
         dataset_id: str | None = None,
         metadata: Mapping[str, Any] | None = None,
     ) -> StoredRun:
-        package_json = _json_object(package, "package")
+        package_json = to_jsonable(package)
+        package_text = _dumps_plain(package_json)
+        if not isinstance(package_json, dict):
+            raise TypeError("package must serialize to a JSON object.")
         run_id = run_id or _optional_str(_nested_get(package_json, "recommendation", "run_id"))
         if not run_id:
             raise ValueError("run_id is required when package.recommendation.run_id is absent.")
@@ -219,7 +227,7 @@ class StorageRepository:
                 VALUES (?, ?, ?, ?, ?, ?)
                 ON CONFLICT(run_id) DO UPDATE SET
                     dataset_id = excluded.dataset_id,
-                    metadata_json = excluded.metadata_json,
+                    metadata_json = json_patch(runs.metadata_json, excluded.metadata_json),
                     package_json = excluded.package_json,
                     updated_at = excluded.updated_at
                 """,
@@ -227,15 +235,16 @@ class StorageRepository:
                     run_id,
                     dataset_id,
                     dumps_json(metadata_json),
-                    dumps_json(package_json),
+                    package_text,
                     now,
                     now,
                 ),
             )
-        saved = self.get_run(run_id)
-        if saved is None:
+            row = conn.execute("SELECT metadata_json, created_at, updated_at FROM runs WHERE run_id = ?", (run_id,)).fetchone()
+        if row is None:
             raise RuntimeError(f"Run was not saved: {run_id}")
-        return saved
+        return StoredRun(run_id=run_id, dataset_id=dataset_id, metadata_json=loads_json(row["metadata_json"]),
+                         package_json=package_json, created_at=row["created_at"], updated_at=row["updated_at"])
 
     def list_runs(self, dataset_id: str | None = None) -> list[StoredRunSummary]:
         sql = """
@@ -346,6 +355,7 @@ class StorageRepository:
 
         with self._connection() as conn:
             cursor = conn.execute("DELETE FROM runs WHERE run_id = ?", (run_id,))
+        self._reclaim_space()
         return RunDeleteResult(run_id=run_id, deleted=cursor.rowcount == 1)
 
     def delete_dataset(self, dataset_id: str, *, delete_runs: bool = False) -> DatasetDeleteResult:
@@ -378,11 +388,29 @@ class StorageRepository:
             if linked_run_ids:
                 conn.execute("DELETE FROM runs WHERE dataset_id = ?", (dataset_id,))
             cursor = conn.execute("DELETE FROM datasets WHERE dataset_id = ?", (dataset_id,))
+        self._reclaim_space()
         return DatasetDeleteResult(
             dataset_id=dataset_id,
             deleted=cursor.rowcount == 1,
             deleted_run_ids=linked_run_ids,
         )
+
+    def _reclaim_space(self) -> None:
+        """지운 자리를 디스크에 돌려준다. 분석 하나가 수십 MB인데 지워도 파일 크기는 그대로였다."""
+        conn = self._open()
+        try:
+            unused, pages = (conn.execute(f"PRAGMA {name}").fetchone()[0] for name in ("freelist_count", "page_count"))
+            if unused * 4 >= pages:  # 빈자리가 적으면 다음 저장이 다시 쓰므로 그대로 둔다.
+                conn.execute("VACUUM")
+        except sqlite3.OperationalError:
+            pass  # 디스크가 모자라거나 다른 창이 쓰는 중이면 다음에 지울 때 다시 한다. 내용은 이미 지웠다.
+        finally:
+            conn.close()
+
+    def _open(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self.db_path)
+        conn.execute("PRAGMA secure_delete = ON")  # 지운 응답 글이 DB 파일의 빈자리에 남지 않게 덮어쓴다.
+        return conn
 
     def _init_db(self) -> None:
         with self._connection() as conn:
@@ -414,7 +442,7 @@ class StorageRepository:
 
     @contextmanager
     def _connection(self) -> Iterator[sqlite3.Connection]:
-        conn = sqlite3.connect(self.db_path)
+        conn = self._open()
         conn.row_factory = sqlite3.Row
         try:
             yield conn
@@ -482,6 +510,13 @@ def _sentiment_summary_defaults(summary: Any, chat_preprocessing: Any) -> dict[s
     return result
 
 
+@lru_cache(maxsize=None)
+def _dataclass_fields(target_type: type[Any]) -> tuple[tuple[str, Any], ...]:
+    # 자료형 정보는 바뀌지 않는다. 응답마다 다시 풀면 저장 결과를 읽는 시간의 대부분을 차지한다.
+    hints = get_type_hints(target_type)
+    return tuple((field.name, hints.get(field.name, Any)) for field in fields(target_type))
+
+
 def _coerce_jsonable(value: Any, target_type: type[Any] | Any) -> Any:
     if target_type is Any or target_type is object:
         return value
@@ -518,12 +553,8 @@ def _coerce_jsonable(value: Any, target_type: type[Any] | Any) -> Any:
     if isinstance(target_type, type) and is_dataclass(target_type):
         if not isinstance(value, Mapping):
             raise TypeError(f"Expected object for {target_type.__name__}.")
-        hints = get_type_hints(target_type)
-        kwargs = {}
-        for field in fields(target_type):
-            if field.name in value:
-                kwargs[field.name] = _coerce_jsonable(value[field.name], hints.get(field.name, Any))
-        return target_type(**kwargs)
+        return target_type(**{name: _coerce_jsonable(value[name], hint)
+                              for name, hint in _dataclass_fields(target_type) if name in value})
 
     if target_type in {str, int, float, bool} and not isinstance(value, target_type):
         return target_type(value)
