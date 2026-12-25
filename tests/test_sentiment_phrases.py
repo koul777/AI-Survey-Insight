@@ -2,7 +2,7 @@
 import unittest
 from unittest.mock import patch
 
-from survey_insight.preprocessing import Morpheme, analyze_morphemes, normalize_text
+from survey_insight.preprocessing import Morpheme, _settle_kiwi, analyze_morphemes, normalize_text
 from survey_insight.sentiment import _compiled_lexicon, analyze_text_sentiment, load_sentiment_lexicon
 from survey_insight.preprocessing import tokenizer_source
 
@@ -119,6 +119,33 @@ class SentimentPhraseTests(unittest.TestCase):
         with patch("survey_insight.sentiment.analyze_morphemes", side_effect=shortened):
             index = _compiled_lexicon.__wrapped__(tokenizer_source())
         self.assertNotIn(("세",), [signature for options in index.values() for signature, _ in options])
+
+    def test_splits_that_changed_in_newer_models_are_brought_back_to_one_shape(self) -> None:
+        """0.24의 풀이를 그대로 넣는다. "어려움 없이"가 부정이 되고 "빠른데 불친절해요"의 앞뒤가 나뉘지 않았다."""
+        def forms(*parts: tuple[str, str, int, int]) -> list[tuple[str, str]]:
+            tokens = _settle_kiwi([Morpheme(*part) for part in parts])
+            self.assertEqual([token.start for token in tokens], sorted(token.start for token in tokens))
+            return [(token.form, token.tag) for token in tokens]
+
+        self.assertEqual(forms(("어렵", "VA", 0, 3), ("음", "EC", 2, 3), ("없", "VA", 4, 5), ("이", "EC", 5, 6)),
+                         [("어렵", "VA"), ("음", "ETN"), ("없", "VA"), ("이", "EC")])
+        self.assertEqual(forms(("번거", "XR", 0, 2), ("롭", "XSA", 2, 3), ("지만", "EC", 3, 5)), [("번거롭", "VA"), ("지만", "EC")])
+        self.assertEqual(forms(("빠르", "VA", 0, 2), ("ᆫ", "ETM", 1, 2), ("데", "NNB", 2, 3), ("불", "XPN", 4, 5)),
+                         [("빠르", "VA"), ("ᆫ데", "EC"), ("불", "XPN")])
+        self.assertEqual(forms(("찾", "VV", 0, 1), ("기", "ETN", 1, 2), ("편해", "NNG", 3, 5), ("요", "JX", 5, 6)),
+                         [("찾", "VV"), ("기", "ETN"), ("편", "XR"), ("하", "XSA"), ("어", "EF"), ("요", "JX")])
+        # 띄어 쓴 '데'와 조사가 붙은 '데'는 곳이나 일을 뜻하는 명사다.
+        for untouched in (
+            (("쓰", "VV", 0, 1), ("는", "ETM", 1, 2), ("데", "NNB", 3, 4), ("시간", "NNG", 5, 7)),
+            (("아프", "VA", 0, 2), ("ᆫ", "ETM", 1, 2), ("데", "NNB", 2, 3), ("가", "JKS", 3, 4)),
+            (("심해", "NNG", 0, 2), ("탐사", "NNG", 3, 5)),
+        ):
+            self.assertEqual(forms(*untouched), [(form, tag) for form, tag, _start, _end in untouched])
+
+        self.check([
+            ("어려움 없이 적응했습니다", "positive"), ("절차가 번거롭지만 괜찮습니다", "mixed"),
+            ("승인은 빠른데 대신 일할 사람이 없어요", "mixed"), ("최신 정보 찾기 편해요", "positive"), ("냄새가 심해요", "negative"),
+        ])
 
 
 if __name__ == "__main__":

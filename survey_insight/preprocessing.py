@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache
 from importlib.metadata import PackageNotFoundError, version
 from threading import RLock
@@ -472,6 +472,34 @@ def _initialize_tokenizer() -> tuple[str, Any | None]:
         return _TOKENIZER_SOURCE, _TOKENIZER_BACKEND
 
 
+# '찾기 편해요'의 '편해'를 명사로 푸는 모델이 있다. 어간과 끝말로 되돌린다.
+_NOUN_LIKE_PREDICATES = {"편해": ("편", "어"), "편하네": ("편", "네"), "심해": ("심", "어")}
+
+
+def _settle_kiwi(tokens: list[Morpheme]) -> list[Morpheme]:
+    """형태소 모델의 버전마다 다르게 푸는 네 가지를 한 모양으로 맞춘다. 감정 사전과 응답에 똑같이 적용한다."""
+    settled: list[Morpheme] = []
+    for index, token in enumerate(tokens):
+        before = settled[-1] if settled else None
+        after = tokens[index + 1] if index + 1 < len(tokens) else None
+        attached = before is not None and before.end >= token.start and before.sentence == token.sentence
+        if token.tag == "EC" and token.form in {"음", "ᆷ"}:  # "어려움 없이"
+            token = replace(token, tag="ETN")
+        elif attached and token.tag == "XSA" and token.form == "롭" and before.tag == "XR":  # "번거롭지만"
+            token = replace(settled.pop(), form=before.form + "롭", tag="VA", end=token.end)
+        elif (attached and token.tag == "NNB" and token.form == "데" and before.tag == "ETM" and before.form in {"ᆫ", "은", "는"}
+              and not (after is not None and after.tag.startswith("J"))):  # "빠른데 불친절해요"
+            token = replace(settled.pop(), form=before.form + "데", tag="EC", end=token.end)
+        elif (token.tag in {"NNG", "NNP"} and token.form in _NOUN_LIKE_PREDICATES
+              and after is not None and after.form in {"요", "이"} and after.start <= token.end):
+            stem, ending = _NOUN_LIKE_PREDICATES[token.form]
+            middle = token.start + len(stem)
+            settled += [replace(token, form=stem, tag="XR", end=middle), replace(token, form="하", tag="XSA", start=middle)]
+            token = replace(token, form=ending, tag="EF", start=middle)
+        settled.append(token)
+    return settled
+
+
 @lru_cache(maxsize=4096)
 def analyze_morphemes(text: str) -> tuple[Morpheme, ...]:
     """Immutable POS/lemma stream; offsets refer to the normalized input.
@@ -482,9 +510,9 @@ def analyze_morphemes(text: str) -> tuple[Morpheme, ...]:
     text = normalize_text(text)
     source, backend = _get_tokenizer_backend()
     if source.startswith("kiwi"):
-        return tuple(Morpheme(str(t.form).lower(), str(t.tag).split("-")[0],
-                              int(t.start), int(t.start + t.len), int(t.sent_position))
-                     for t in backend.tokenize(text, normalize_coda=True, split_complex=True))
+        return tuple(_settle_kiwi([Morpheme(str(t.form).lower(), str(t.tag).split("-")[0],
+                                            int(t.start), int(t.start + t.len), int(t.sent_position))
+                                   for t in backend.tokenize(text, normalize_coda=True, split_complex=True)]))
     if source.startswith("konlpy_okt"):
         # Okt does not provide reliable character spans; use the conservative
         # lexical fallback for sentiment and preserve its noun extraction.
