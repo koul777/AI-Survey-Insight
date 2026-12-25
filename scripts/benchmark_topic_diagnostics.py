@@ -50,6 +50,10 @@ def main() -> None:
                       for subject, texts in fixture["topics"].items()
                       for text in texts[:4 if subject == "facilities" else 8]]
         results.append(run("imbalanced_paraphrases", imbalanced, True))
+    surveys = json.loads((ROOT / "tests/fixtures/topic_surveys.json").read_text(encoding="utf-8"))["surveys"]
+    for survey in surveys:
+        answers = [{"response": text, "gold": topic} for topic, texts in survey["topics"].items() for text in texts]
+        results += [run(survey["name"], answers, local) for local in ([False, True] if args.local_embeddings else [False])]
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps({"scope": fixture["description"], "results": results},
                                   ensure_ascii=False, indent=2), encoding="utf-8")

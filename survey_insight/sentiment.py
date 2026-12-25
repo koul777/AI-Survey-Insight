@@ -127,6 +127,9 @@ def _compiled_lexicon(backend_source: str) -> dict[str, list[tuple[tuple[str, ..
                 continue
             if len(tokens) == 1 and len(tokens[0].form) == 1 and tokens[0].tag not in {"VA", "VV", "VX", "XR", "UNKNOWN"}:
                 continue
+            # 새 형태소 모델은 "세심"을 '세'로 줄이기도 한다. 표제어보다 짧아진 한 글자는 딴 낱말이다.
+            if len(tokens) == 1 and len(tokens[0].form) == 1 and len(re.sub(r"하?다$|하$", "", phrase)) > 1:
+                continue
             # "원만"이 '원'+'만'으로 풀리면 "5천 원만"까지 걸린다.
             if " " not in phrase and any(token.tag.startswith("J") for token in tokens):
                 continue
@@ -272,7 +275,9 @@ def _adjust_match(text: str, tokens: Sequence[Morpheme], start: int, end: int,
         return None
     pre_negations = [t for index, t in enumerate(before)
                      if t.form in {"안", "못"} and t.tag in {"MAG", "VX"}
-                     and all(later.tag == "MAG" for later in before[index + 1:])]
+                     and all(later.tag == "MAG" for later in before[index + 1:])
+                     # "말도 안 되게 유익한": 기계에 따라 '되게'가 부사로 풀리지만 '안 되게'는 부정이 아니다.
+                     and not (index + 1 < len(before) and before[index + 1].form == "되게")]
     post_negations = [t for t in after if (t.form in {"안", "않", "못하", "못"} and t.tag in {"VX", "VV", "MAG"})
                       or (t.form == "아니" and t.tag == "VCN") or (t.form == "없" and t.tag == "VA")
                       or (t.form == "없이" and t.tag == "MAG")]

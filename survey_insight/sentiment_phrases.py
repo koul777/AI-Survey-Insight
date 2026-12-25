@@ -160,8 +160,10 @@ def denied_after(tokens: Sequence[Morpheme], index: int) -> int | None:
 
 
 def _noun_at(tokens: Sequence[Morpheme], index: int) -> tuple[str, int]:
-    """'형평/성', '이직/률'처럼 나뉜 낱말을 이은 이름과 마지막 자리."""
-    if index + 1 < len(tokens) and tokens[index + 1].tag == "XSN" and tokens[index + 1].form in {"성", "률", "율", "도", "량", "감"}:
+    """'형평/성', '이직/률'처럼 나뉜 낱말을 이은 이름과 마지막 자리. '량'은 모델에 따라 명사로도 풀린다."""
+    after = tokens[index + 1] if index + 1 < len(tokens) else None
+    if after is not None and (after.tag == "XSN" and after.form in {"성", "률", "율", "도", "량", "감"}
+                              or after.tag == "NNG" and after.form == "량" and after.start == tokens[index].end):
         return tokens[index].form + tokens[index + 1].form, index + 1
     return tokens[index].form, index
 

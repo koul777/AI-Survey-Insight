@@ -744,7 +744,9 @@ class ExternalFailureTest(unittest.TestCase):
                  (HTTPError("https://api.openai.com", 429, "no", {}, None), "한도"), (HTTPError("https://api.openai.com", 503, "no", {}, None), "잠시 뒤"),
                  (URLError("no route"), "인터넷 연결"), (ValueError("bad"), "다른 모델")]
         for error, advice in cases:
-            with self.subTest(error=repr(error)), patch("urllib.request.urlopen", side_effect=error):
+            # 자동 검사는 외부 접속을 막고 돌므로 여기서만 푼다. 요청은 가짜라서 밖으로 나가지 않는다.
+            with self.subTest(error=repr(error)), patch.dict("os.environ", {"SURVEY_INSIGHT_DISABLE_NETWORK": ""}), patch(
+                    "urllib.request.urlopen", side_effect=error):
                 warning = enhance_with_user_llm(package, provider="openai", api_key=key)[0]
                 embedded = embed_texts_with_provider(["교육"], "openai", key).warnings[0]
                 for text in (warning, embedded):

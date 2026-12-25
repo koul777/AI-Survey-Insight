@@ -1,7 +1,8 @@
 """낱말만으로는 감정이 정해지지 않는 문형("야근이 줄었다"와 "인력이 줄었다")을 확인한다."""
 import unittest
+from unittest.mock import patch
 
-from survey_insight.preprocessing import normalize_text
+from survey_insight.preprocessing import Morpheme, analyze_morphemes, normalize_text
 from survey_insight.sentiment import _compiled_lexicon, analyze_text_sentiment, load_sentiment_lexicon
 from survey_insight.preprocessing import tokenizer_source
 
@@ -95,6 +96,29 @@ class SentimentPhraseTests(unittest.TestCase):
         ])
         registered = {entry.term for options in _compiled_lexicon(tokenizer_source()).values() for _, entry in options}
         self.assertEqual(registered, {entry.term for entry in load_sentiment_lexicon()})
+
+    def test_other_splits_by_newer_models_or_machines_give_the_same_reading(self) -> None:
+        # 형태소 모델 0.24는 "세심하다"를 '세'로, "업무량"을 '업무'+'량'으로 푼다. 맥의 0.23은 '되게'를 부사로 푼다.
+        def split(*parts: tuple[str, str, int, int]):
+            return tuple(Morpheme(*part) for part in parts)
+
+        _compiled_lexicon(tokenizer_source())
+        cases = [
+            ("업무량이 늘었습니다", "negative", split(("업무", "NNG", 0, 2), ("량", "NNG", 2, 3), ("이", "JKS", 3, 4),
+                                               ("늘", "VV", 5, 6), ("었", "EP", 6, 7), ("습니다", "EF", 7, 10))),
+            ("말도 안 되게 유익한 교육", "positive", split(("말", "NNG", 0, 1), ("도", "JX", 1, 2), ("안", "MAG", 3, 4), ("되게", "MAG", 5, 7),
+                                                 ("유익", "NNG", 8, 10), ("하", "XSA", 10, 11), ("\u11ab", "ETM", 10, 11), ("교육", "NNG", 12, 14))),
+        ]
+        for text, expected, tokens in cases:
+            with self.subTest(text=text), patch("survey_insight.sentiment.analyze_morphemes", return_value=tokens):
+                self.assertEqual(analyze_text_sentiment(text).polarity_label, expected)
+
+        def shortened(phrase: str):
+            return split(("세", "VA", 0, 1)) if phrase == "세심하다" else analyze_morphemes(phrase)
+
+        with patch("survey_insight.sentiment.analyze_morphemes", side_effect=shortened):
+            index = _compiled_lexicon.__wrapped__(tokenizer_source())
+        self.assertNotIn(("세",), [signature for options in index.values() for signature, _ in options])
 
 
 if __name__ == "__main__":
